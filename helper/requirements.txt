@@ -1,0 +1,2 @@
+quran-muaalem==0.3.0
+transformers==4.56.2

@@ -1,0 +1,16 @@
+# builds
+build/
+dist/
+dist_new/
+# local AI environment (recreate with helper/requirements.txt)
+helper/.venv/
+__pycache__/
+# personal recordings and session logs: never commit
+sessions/
+*.wav
+*.log
+# Quran text: not redistributed here, create it with  python tools/build_data.py
+data/quran.json
+# secrets
+.env*
+*.pem
