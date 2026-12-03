@@ -740,6 +740,7 @@ function applyJudgement(sess, res) {
     tr.fin[k] = 1; tr.st[k] = v.ok ? ST.OK : ST.LETTER; tr.heard[k] = '';
     if (v.ok) { el.classList.add('ok'); delete R.tj[k]; el.removeAttribute('data-tj'); }
     else if (v.soft) { el.classList.add('letter'); R.tj[k] = [`The ${v.letters[0]} sounded light, like ${v.letters[1]}. Raise the back of your tongue.`]; el.dataset.tj = R.tj[k][0]; } // yellow: a heavy letter said lightly
+    else if (v.unsure) { el.classList.add('letter'); R.tj[k] = ['Check this word: it may not have sounded as written, but the judge is not sure']; el.dataset.tj = R.tj[k][0]; } // yellow: unsure
     else { bad++; el.classList.add('sperr'); R.tj[k] = [v.heard ? 'It did not sound as written here' : 'This word was not heard']; el.dataset.tj = R.tj[k][0]; }
     if (k > tr.last && sess.active) tr.last = k;
   }

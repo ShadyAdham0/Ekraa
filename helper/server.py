@@ -246,8 +246,8 @@ class H(BaseHTTPRequestHandler):
                 moshaf = moshaf_from(q)
                 ref = quran_phonetizer(Aya(s, a).get().uthmani, moshaf, remove_spaces=True)
                 with lock:
-                    heard = state["model"]([wave], [ref], sampling_rate=16000)[0].phonemes.text
-                r = strict.judge(heard, s, a, w, moshaf)
+                    said = state["model"]([wave], [ref], sampling_rate=16000)[0].phonemes
+                r = strict.judge(said.text, s, a, w, moshaf, said.probs)
             else:
                 r = analyze(int(q["s"][0]), int(q["a"][0]), wave, q)
             self._json(200, r)

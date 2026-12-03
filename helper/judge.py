@@ -17,6 +17,25 @@ def norm(ph):
 _cache = {}
 
 
+def norm_conf(raw, probs):
+    """norm() of what was heard, keeping the model's confidence for every remaining character (the lowest of a merged run)."""
+    out, conf = "", []
+    for i, c in enumerate(raw):
+        c = norm(c)
+        if not c:
+            continue
+        p = float(probs[i]) if probs is not None and i < len(probs) else 1.0
+        if out and out[-1] == c:
+            conf[-1] = min(conf[-1], p)
+        else:
+            out += c
+            conf.append(p)
+    return out, conf
+
+
+SURE = 0.9  # a difference the model heard with less confidence than this is shown as "check this", not as a mistake
+
+
 def ayah_words(s, a, moshaf):
     """(reference sounds of the ayah, [end position of each word in them])"""
     key = (s, a, repr(moshaf))
@@ -118,20 +137,21 @@ def strip_opening(heard, text, moshaf):
     return heard[j:] if prev[j] / len(ref) < 0.3 else heard
 
 
-def judge(heard_raw, s, a, w, moshaf):
-    heard = norm(heard_raw)
+def judge(heard_raw, s, a, w, moshaf, probs=None):
+    heard, conf = norm_conf(heard_raw, probs)
     if w == 0 or (a, w) == (1, 0):
         heard = strip_opening(heard, ISTIADHA, moshaf)
         if s not in (1, 9) and a == 1 and w == 0:
             heard = strip_opening(heard, Aya(1, 1).get().uthmani, moshaf)
     ref, owner, items, p0 = reference(s, a, w, moshaf)
+    conf = conf[len(conf) - len(heard):]  # a stripped opening came off the front
     if len(heard) < 3 or not ref:
         return {"words": [], "next": None, "heard": heard_raw}
     ops, start, end, cost = align(heard, ref, p0)
     if end <= start or cost / max(len(heard), 1) > 0.65:  # noise or something else entirely: say nothing rather than guess
         return {"words": [], "next": None, "heard": heard_raw}
     n = len(heard)
-    errs, said, covered = {}, {}, {}
+    errs, said, covered, sure = {}, {}, {}, {}
     for pos, r, h, hi in ops:
         k = owner[min(max(pos, 0), len(owner) - 1)]
         if h:
@@ -146,6 +166,9 @@ def judge(heard_raw, s, a, w, moshaf):
         if hi <= 1 and not r and (h == "ء" or h in VOWELS):
             continue
         errs.setdefault(k, []).append((r, h))
+        # how sure: of the sound heard instead, or, for a missing sound, of the sounds on both sides of the gap
+        c = conf[hi] if h else min(conf[max(hi, 0):hi + 2] or [1.0])
+        sure[k] = max(sure.get(k, 0.0), c)  # one clearly heard difference is enough to call it a mistake
     out = []
     first_k, last_k = owner[start], owner[end - 1]
     done_to = None
@@ -155,7 +178,7 @@ def judge(heard_raw, s, a, w, moshaf):
             continue  # only a sliver of an edge word is in this stretch: it belongs to the neighbouring one
         bad = errs.get(k, [])
         soft = len(bad) == 1 and bad[0] in HEAVY_LIGHT
-        out.append({"a": ay, "w": wi, "ok": not bad, "soft": soft, "letters": list(bad[0]) if soft else None, "expected": ph, "heard": said.get(k, ""), "n": len(bad)})
+        out.append({"a": ay, "w": wi, "ok": not bad, "unsure": bool(bad) and sure.get(k, 1.0) < SURE, "conf": round(sure.get(k, 1.0), 2), "soft": soft, "letters": list(bad[0]) if soft else None, "expected": ph, "heard": said.get(k, ""), "n": len(bad)})
         done_to = k
     skipped = []
     here = next((i for i, x in enumerate(items) if (x[0], x[1]) >= (a, w)), 0)
