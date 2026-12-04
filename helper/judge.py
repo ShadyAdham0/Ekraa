@@ -174,16 +174,20 @@ def judge(heard_raw, s, a, w, moshaf, probs=None):
     done_to = None
     for k in range(first_k, last_k + 1):
         ay, wi, ph = items[k]
-        if covered.get(k, 0) < max(1, 0.5 * len(ph)) and k in (first_k, last_k):
-            continue  # only a sliver of an edge word is in this stretch: it belongs to the neighbouring one
+        here_k = next((i for i, x in enumerate(items) if (x[0], x[1]) >= (a, w)), 0)
+        if covered.get(k, 0) < max(1, 0.5 * len(ph)) and (k == last_k or (k == first_k and k < here_k)):
+            continue  # only a sliver of an edge word is in this stretch: it belongs to the neighbouring one (never drop the word we are waiting for)
         bad = errs.get(k, [])
         soft = len(bad) == 1 and bad[0] in HEAVY_LIGHT
         out.append({"a": ay, "w": wi, "ok": not bad, "unsure": bool(bad) and sure.get(k, 1.0) < SURE, "conf": round(sure.get(k, 1.0), 2), "soft": soft, "letters": list(bad[0]) if soft else None, "expected": ph, "heard": said.get(k, ""), "n": len(bad)})
         done_to = k
     skipped = []
     here = next((i for i, x in enumerate(items) if (x[0], x[1]) >= (a, w)), 0)
-    if first_k > here and first_k - here <= 12:
-        skipped = [{"a": items[k][0], "w": items[k][1]} for k in range(here, first_k)]
+    # words before the first one heard count as skipped only when what was heard starts cleanly on a later word
+    # (its first two words both right), otherwise the start was probably just said unclearly
+    anchor = [x for x in out[:2]]
+    if first_k > here and first_k - here <= 12 and len(anchor) == 2 and all(x["ok"] for x in anchor) and cost / max(n, 1) < 0.25:
+        skipped = [{"a": items[k][0], "w": items[k][1]} for k in range(here, first_k) if not (s == 1 and items[k][0] == 1)]  # al-Fatiha: its bismillah is optional
     nxt = None
     if done_to is not None:
         if done_to + 1 < len(items):

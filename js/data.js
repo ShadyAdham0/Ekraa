@@ -80,7 +80,7 @@ export class Quran {
   ayah(s, i) { return this.surahs[s - 1].ayahs[i - 1]; }
 
   /** Find where a recognized phrase occurs. restrict = [startAyahIdx, endAyahIdx) in this.flat, or null for the whole Quran. */
-  locate(hyp, restrict) {
+  locate(hyp, restrict, near) {
     const H = hyp.split(' ').filter(Boolean).map(skel); if (H.length < 3) return null;
     const k = Math.min(6, H.length), q = H.slice(-k);
     let lo = 0, hi = this.sw.length;
@@ -91,7 +91,8 @@ export class Quran {
       if (hits < Math.ceil(k * 0.5)) continue;
       let c = 0; for (let j = 0; j < k; j++) c += this.sw[s + j] === q[j] ? 0 : Math.min(1, lev(this.sw[s + j], q[j]) / Math.max(q[j].length, 1));
       c /= k;
-      if (!best || c < best.cost) best = { cost: c, start: s, k };
+      const score = c + (near === undefined ? 0 : Math.min(0.15, Math.abs(s - near) * 0.003)); // equally good matches: the one nearest the reciter wins
+      if (!best || score < best.score) best = { cost: c, score, start: s, k };
     }
     if (!best || best.cost > 0.3) return null;
     const endW = best.start + best.k - 1, ai = this.swa[endW], a = this.flat[ai];

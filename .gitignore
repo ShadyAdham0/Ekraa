@@ -11,6 +11,8 @@ sessions/
 *.log
 # Quran text: not redistributed here, create it with  python tools/build_data.py
 data/quran.json
+# the judge model (611 MB, over GitHub's file limit): create it with  python tools/export_judge.py
+models/judge/*.onnx
 # secrets
 .env*
 *.pem

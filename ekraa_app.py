@@ -96,6 +96,16 @@ def start_helper():
     """The optional AI tajweed teacher (needs the helper folder with its .venv; see helper/server.py)."""
     if helper_up():
         return None
+    # the small judge is built into this app: run it in-process (no separate Python needed)
+    if os.path.exists(os.path.join(RES, "models", "judge", "judge.int8.onnx")):
+        try:
+            os.environ["EKRAA_JUDGE_DIR"] = os.path.join(RES, "models", "judge")
+            sys.path.insert(0, os.path.join(RES, "helper"))
+            import server as judge_server
+            threading.Thread(target=judge_server.serve, daemon=True).start()
+            return None
+        except Exception as e:  # fall back to a helper folder with its own Python
+            print("built-in judge failed:", e)
     cands = [os.environ.get("TARTEEL_HELPER", ""), os.path.join(EXE_DIR, "helper"), os.path.join(EXE_DIR, "..", "helper"), r"D:\tarteel\helper"]
     for d in cands:
         py = os.path.join(d, ".venv", "Scripts", "python.exe") if d else ""

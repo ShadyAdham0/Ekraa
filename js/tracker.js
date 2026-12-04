@@ -220,6 +220,7 @@ export class Tracker {
     let rs = p, h = hEnd - K; while (rs > this.start && h > 0 && E[rs - 1].n === H[h - 1]) { rs--; h--; }
     const changed = [], old = this.last;
     for (let e = rs; e <= Math.min(this.N - 1, old); e++) {
+      if (this.st[e] >= ST.LETTER && this.fin[e]) continue; // a mistake already made stays counted, even when the reciter goes back
       if (this.st[e] !== ST.PENDING) changed.push(e);
       this.st[e] = ST.PENDING; this.fin[e] = 0; this.okSeen[e] = 0; this.okConf[e] = 0; this.acBad[e] = 0; this.acOk[e] = 0; this.fOk[e] = 0; this.fBad[e] = 0; this.okAfter[e] = 0; this.bad[e] = 0; this.skipObs[e] = 0; this.age[e] = 0; this.badKind[e] = 0; this.bestD[e] = 9; this.heard[e] = '';
     }

@@ -11,13 +11,35 @@ import json, os, sys, time, threading
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from urllib.parse import urlparse, parse_qs
 import numpy as np
-import torch
 import diff_match_patch as dmp
 from quran_transcript import Aya, quran_phonetizer, MoshafAttributes
-from quran_muaalem import Muaalem
-from quran_muaalem.explain import segment_groups
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import judge as strict
+try:  # the small int8 ONNX judge (no PyTorch); the full model is only used when it is missing
+    import lite
+    LITE = os.path.exists(os.path.join(lite.DIR, "judge.int8.onnx")) and not os.environ.get("EKRAA_FULL_MODEL")
+except ImportError:
+    LITE = False
+if not LITE:
+    import torch
+    from quran_muaalem import Muaalem
+try:
+    from quran_muaalem.explain import segment_groups
+except ImportError:
+    segment_groups = None
+
+
+class _Out:  # same shape as the full model's output, phonemes only
+    def __init__(self, ph):
+        self.phonemes, self.sifat = ph, []
+
+
+class LiteModel:
+    def __init__(self):
+        self.j = lite.Judge()
+
+    def __call__(self, waves, refs, sampling_rate=16000):
+        return [_Out(self.j.phonemes(w)) for w in waves]
 
 PORT = int(os.environ.get("TARTEEL_HELPER_PORT", 8765))
 ALLOWED = {"http://localhost:8000", "http://127.0.0.1:8000"}
@@ -41,6 +63,11 @@ lock = threading.Lock()
 def load_model():
     state["loading"] = True
     try:
+        if LITE:
+            t0 = time.time()
+            state["model"], state["device"], state["ready"] = LiteModel(), "cpu (int8)", True
+            print(f"small model ready in {time.time() - t0:.1f}s", flush=True)
+            return
         dev = "cuda" if torch.cuda.is_available() else "cpu"
         torch.set_num_threads(max(1, (os.cpu_count() or 4) // 2))  # leave cores for the live follower, which runs while this judges
         t0 = time.time()
@@ -168,7 +195,7 @@ def analyze(s, a, wave, q):
     issues = [x for x in issues if not (x["kind"] in ("extra", "ghunna_long", "madd_long", "unclear") and (x["pos"] == 0 or x["pos"] >= len(refp) - 1) and x["ref_len"] <= 1)
               and not (x["kind"] == "ghunna_short" and x["pos"] + x["ref_len"] >= len(refp))]
     # characteristic (sifat) checks, only when the phoneme string matched exactly (otherwise groups are misaligned)
-    if heard == refp:
+    if heard == refp and out.sifat and segment_groups:
         try:
             exp_chunks = [x.phonemes for x in ref.sifat]; groups = [x.phonemes_group for x in out.sifat]
             pairs = segment_groups(ref_groups=exp_chunks, groups=groups, diffs=diffs)
@@ -227,7 +254,7 @@ class H(BaseHTTPRequestHandler):
 
     def do_GET(self):
         if urlparse(self.path).path == "/status":
-            return self._json(200, {"ok": True, "ready": state["ready"], "loading": state["loading"], "device": state["device"], "error": state["error"], "model": "obadx/muaalem-model-v3_2"})
+            return self._json(200, {"ok": True, "ready": state["ready"], "loading": state["loading"], "device": state["device"], "error": state["error"], "model": "obadx/muaalem-model-v3_2" + (" (int8 ONNX)" if LITE else "")})
         self._json(404, {"error": "not found"})
 
     def do_POST(self):
@@ -257,9 +284,13 @@ class H(BaseHTTPRequestHandler):
     def log_message(self, *a): pass
 
 
-if __name__ == "__main__":
+def serve():
     threading.Thread(target=load_model, daemon=True).start()
     srv = ThreadingHTTPServer(("127.0.0.1", PORT), H)
     print(f"Tajweed helper on http://127.0.0.1:{PORT} (loading model...)", flush=True)
-    try: srv.serve_forever()
+    srv.serve_forever()
+
+
+if __name__ == "__main__":
+    try: serve()
     except KeyboardInterrupt: pass

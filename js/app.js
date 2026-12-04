@@ -1,5 +1,5 @@
 import { Recognizer, Mic, scoreWords } from './asr.js';
-import { Quran, RULES, RECITERS, ayahAudioUrl, wordAudioUrl, normWord, skel } from './data.js';
+import { Quran, RULES, RECITERS, ayahAudioUrl, wordAudioUrl, normWord, skel, wordCost } from './data.js';
 import { Tracker, ST } from './tracker.js';
 import { sfx } from './sfx.js';
 
@@ -229,7 +229,7 @@ function renderText() {
     buf += `<span class="ay" data-a="${ai}">${ws}<span class="num">${arDigits(a.i)}</span>${a.e ? `<span class="tr"><b>${a.i}</b>${esc(a.e)}</span>` : ''}</span> `;
   });
   flush();
-  const bism = (s.n !== 1 && s.n !== 9) ? '<div class="bism ar">بِسْمِ ٱللَّهِ ٱلرَّحْمَٰنِ ٱلرَّحِيمِ</div>' : '';
+  const bism = (s.n !== 1 && s.n !== 9) ? '<div class="bism ar" title="Optional: shown green when you recite it">بِسْمِ ٱللَّهِ ٱلرَّحْمَٰنِ ٱلرَّحِيمِ</div>' : '';
   const head = `<div class="sbanner"><div class="ar">سورة ${esc(s.ar)}</div><small>${esc(s.en.toUpperCase())} · ${s.type.toUpperCase()} · ${s.ayahs.length} AYAT</small></div>${bism}`;
   $('#mf').innerHTML = head + parts.join('');
   applyLayout();
@@ -422,16 +422,17 @@ async function pass(sess) {
     const tr = sess.tr;
     const voiced = sess.voiced; sess.voiced = 0;
     const hc = rec.headCut(win); (sess.log ||= []).push({ t: out.text, h: hc, o: !quiet, v: +voiced.toFixed(3) });
-    const changed = tr.update(out.text, { headCut: hc, tailOpen: !quiet, voiced, score: ws => scoreWords(out, ws), span: [total - len, len] });
+    const said = stripOpening(sess, out.text, hc); // a spoken opening (seeking refuge, bismillah) is welcome but not part of the text
+    const changed = tr.update(said, { headCut: hc, tailOpen: !quiet, voiced, score: ws => scoreWords(out, ws), span: [total - len, len] });
     if (tr.rewound) { // the reciter went back and repeated: clear that stretch and follow them
       const rw = tr.rewound; tr.rewound = null;
       const ai0 = R.E[rw.from].ai; sess.restart[ai0] = Math.max(sess.ayahEnd[ai0] ?? 0, sess.samples - 6 * 16000);
       R.s.ayahs.forEach((_, ai) => { if (ai >= ai0 && ai <= R.E[Math.min(rw.to, R.E.length - 1)].ai) { sess.counted.delete(ai); delete sess.ayahEnd[ai]; if (ai > ai0) delete sess.ayahStart[ai]; } });
       sess.settled = false; sess.finishing = 0; R.userScroll = 0;
       sess.jp = { a: R.s.ayahs[R.E[rw.from].ai].i, w: R.E[rw.from].wi };
-      R.els.forEach((el, k) => { if (k >= rw.from) { el.classList.remove('sperr', 'tjerr'); el.removeAttribute('data-j'); delete R.tj?.[k]; } });
       cutAtPause(); // drop the old recitation from the audio window so it can't pull the cursor forward again
     }
+    if (R.s.n === 1) for (let e = tr.start; e < R.firstE[1]; e++) if (tr.st[e] === ST.SKIPPED) { tr.st[e] = ST.PENDING; tr.fin[e] = 1; R.els[e]?.classList.remove('skip'); }
     paintChanges(changed); paintNow(); updateStats();
     if (S.showHeard && out.text) setHeard(out.text);
     // lost position? (user jumped elsewhere) -> relocate
@@ -454,13 +455,32 @@ function cutAtPause() { // the repeat usually starts after a short pause: keep o
     if (q >= 6 && e.slice(f + 1).some(x => x >= thr)) { rec.cutFrom((nf - f) * F / 16000 + 0.15); return; }
   }
 }
+const ISTIADHA = 'اعوذ بالله من الشيطن الرجيم'.split(' ').map(normWord), BISMILLAH = 'بسم الله الرحمن الرحيم'.split(' ').map(normWord);
+/** Remove a spoken opening from the start of the transcript. Optional: nothing is marked if it is left out.
+ *  The bismillah before a surah (not al-Fatiha, where it is ayah 1, nor at-Tawbah) is shown as read when it is heard. */
+function stripOpening(sess, text, headCut) {
+  const tr = sess.tr; if (tr.last >= tr.start + 8) return text;
+  const bism = R.s.n !== 1 && R.s.n !== 9 && sess.startAi === 0;
+  const open = bism ? [...ISTIADHA, ...BISMILLAH] : ISTIADHA, starts = bism ? [0, ISTIADHA.length] : [0];
+  const H = text.split(' ').filter(Boolean); let i = 0, j = 0, hits = 0;
+  while (i < H.length) { // the opening in order, at most one word missed; it has to begin at its first word unless the window cut it
+    const near = i === 0 ? (headCut ? open.map((_, k) => k) : starts) : [j, j + 1];
+    const k = near.find(k => k < open.length && (wordCost(H[i], open[k]) <= 0.34 || (i === 0 && headCut && H[i].length >= 2 && open[k].endsWith(H[i]))));
+    if (k === undefined) break;
+    if (bism && k >= ISTIADHA.length) hits++;
+    j = k + 1; i++;
+  }
+  if (hits >= 3 && !sess.bismSaid) { sess.bismSaid = true; $('.bism')?.classList.add('said'); }
+  return i ? H.slice(i).join(' ') : text;
+}
 function paintChanges(changed) {
   const tr = R.sess.tr;
   for (const e of changed) {
     const el = R.els[e]; if (!el || el.dataset.j) continue; const st = tr.st[e]; // words the judge has ruled on keep its ruling
     const was = el.classList.contains('letter') || el.classList.contains('wrong') || el.classList.contains('skip');
     el.classList.remove('ok', 'heard', 'letter', 'wrong', 'skip');
-    if (st === ST.OK) el.classList.add(R.sess?.judgeOn ? 'heard' : 'ok'); // 'heard' until the judge has listened to it
+    if (R.sess?.judgeOn) { if (st !== ST.PENDING) el.classList.add('heard'); el.removeAttribute('data-h'); continue; } // the judge decides every colour; until then a word is only 'heard'
+    if (st === ST.OK) el.classList.add('ok');
     else if (st === ST.LETTER) { el.classList.add('letter'); if (tr.heard[e]) el.dataset.h = tr.heard[e]; else el.removeAttribute('data-h'); }
     else if (st === ST.WRONG) { el.classList.add('wrong'); el.dataset.h = tr.heard[e]; }
     else if (st === ST.SKIPPED) el.classList.add('skip');
@@ -504,10 +524,13 @@ function ayahProgress(sess) {
 }
 function relocate(sess, text) {
   const s = R.s, a0 = Q.sf[s.n], restrict = [a0, a0 + s.ayahs.length];
-  let loc = Q.locate(text, restrict);
+  const here = Q.firstWord(a0) + sess.tr.ptr; // where the reciter is now, as a word index in the whole Quran
+  let loc = Q.locate(text, restrict, here);
   if (loc) {
     const ai = loc.ayahIdx - a0, idx = R.firstE[ai] + loc.word - loc.k + 1;
-    if (Math.abs(idx - sess.tr.ptr) > 6) { sess.tr.jump(Math.max(0, idx)); resetWords(Math.max(0, idx)); sess.counted.clear(); sess.jp = { a: s.ayahs[ai].i, w: 0 }; paintNow(); toast(`Jumped to ayah ${s.ayahs[ai].i}`); }
+    // a jump far back needs a clear, long match: repeated phrases (الرحمن الرحيم, ...) must not send the cursor to an old ayah
+    const farBack = idx < sess.tr.ptr - 12 && !(loc.cost <= 0.08 && loc.k >= 5);
+    if (Math.abs(idx - sess.tr.ptr) > 6 && !farBack) { sess.tr.jump(Math.max(0, idx)); sess.counted.clear(); sess.jp = { a: s.ayahs[ai].i, w: R.E[Math.max(0, idx)].wi }; paintNow(); toast(`Jumped to ayah ${s.ayahs[ai].i}`); }
     return;
   }
   loc = Q.locate(text, null);
@@ -678,7 +701,7 @@ function settingsPage() {
 }
 
 /* ============ AI TAJWEED TEACHER (local Muaalem helper) ============ */
-const HELPER = 'http://127.0.0.1:8765';
+const HELPER = 'http://127.0.0.1:' + (+new URLSearchParams(location.search).get('judge') || 8765); // ?judge=PORT for testing
 const MADD = { short: [2, 4, 2], standard: [4, 4, 4], long: [5, 5, 6] };
 async function helperStatus() {
   try { const c = new AbortController(); setTimeout(() => c.abort(), 1200); const r = await fetch(HELPER + '/status', { signal: c.signal }); return await r.json(); } catch { return null; }
@@ -720,7 +743,7 @@ function runJudge(sess) { // one request at a time, in order; resolves when the 
     while (sess.queue.length && R === view) {
       if (!sess.judgeOn) { const st = await helperStatus(); if (!st?.ready) { sess.queue.shift(); continue; } sess.judgeOn = true; }
       const [from, to] = sess.queue.shift();
-      if (to - from < 9600) continue;
+      if (to - from < 5600) continue;
       try {
         const res = await (await fetch(`${HELPER}/judge?s=${view.s.n}&a=${sess.jp.a}&w=${sess.jp.w}`, { method: 'POST', body: audioSlice(sess, from, to).buffer })).json();
         if (res.error) throw new Error(res.error);
@@ -736,6 +759,7 @@ function applyJudgement(sess, res) {
   const tr = sess.tr; let bad = 0; R.tj ||= {};
   for (const v of res.words) {
     const k = kOf(v.a, v.w), el = R.els[k]; if (k < 0 || !el) continue;
+    if (el.dataset.j && tr.st[k] >= ST.LETTER && v.ok) continue; // a mistake already made stays, even if the word is read right later
     el.classList.remove('ok', 'heard', 'letter', 'wrong', 'skip', 'sperr'); el.removeAttribute('data-h'); el.dataset.j = '1';
     tr.fin[k] = 1; tr.st[k] = v.ok ? ST.OK : ST.LETTER; tr.heard[k] = '';
     if (v.ok) { el.classList.add('ok'); delete R.tj[k]; el.removeAttribute('data-tj'); }
