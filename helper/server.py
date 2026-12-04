@@ -41,9 +41,29 @@ class LiteModel:
     def __call__(self, waves, refs, sampling_rate=16000):
         return [_Out(self.j.phonemes(w)) for w in waves]
 
-PORT = int(os.environ.get("TARTEEL_HELPER_PORT", 8765))
+# Local use (default): only this computer, only the Ekraa app.  Online use: EKRAA_PUBLIC=1 plus EKRAA_ORIGINS (see deploy/README.md).
+PUBLIC = os.environ.get("EKRAA_PUBLIC") == "1"
+PORT = int(os.environ.get("PORT") or os.environ.get("TARTEEL_HELPER_PORT") or 8765)
 ALLOWED = {"http://localhost:8000", "http://127.0.0.1:8000"}
-ALLOWED |= {o for o in os.environ.get("EKRAA_TEST_ORIGIN", "").split(",") if o}  # test runs only
+ALLOWED |= {o.strip().rstrip("/") for o in (os.environ.get("EKRAA_ORIGINS", "") + "," + os.environ.get("EKRAA_TEST_ORIGIN", "")).split(",") if o.strip()}
+KEY = os.environ.get("EKRAA_KEY", "")            # optional shared key the app sends as X-Ekraa-Key (keeps casual callers out)
+MAX_SECONDS = float(os.environ.get("EKRAA_MAX_SECONDS", 30))   # longest audio one request may send
+PER_MINUTE = int(os.environ.get("EKRAA_PER_MINUTE", 90))       # requests per minute from one address
+QUEUE = threading.BoundedSemaphore(int(os.environ.get("EKRAA_QUEUE", 6)))  # requests waiting for the model at once
+TRUST_PROXY = os.environ.get("EKRAA_TRUST_PROXY") == "1"        # behind the host's HTTPS proxy: read the caller from X-Forwarded-For
+_hits, _hits_lock = {}, threading.Lock()
+
+
+def too_many(ip):
+    now = time.time()
+    with _hits_lock:
+        q = [t for t in _hits.get(ip, []) if now - t < 60]
+        q.append(now)
+        _hits[ip] = q
+        if len(_hits) > 5000:  # forget idle callers
+            for k in [k for k, v in _hits.items() if now - v[-1] > 60]:
+                del _hits[k]
+        return len(q) > PER_MINUTE
 MADD = set("اۦۥ")      # prolongation letters in the phonetic script
 GHUNNA = set("نم")
 VOWELS = {"َ": "fatha", "ُ": "damma", "ِ": "kasra"}
@@ -229,7 +249,7 @@ class H(BaseHTTPRequestHandler):
         if o in ALLOWED:
             self.send_header("Access-Control-Allow-Origin", o)
             self.send_header("Vary", "Origin")
-            self.send_header("Access-Control-Allow-Headers", "content-type")
+            self.send_header("Access-Control-Allow-Headers", "content-type, x-ekraa-key")
             self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
             self.send_header("Access-Control-Allow-Private-Network", "true")
 
@@ -243,6 +263,8 @@ class H(BaseHTTPRequestHandler):
         """Answer only to our own local names: a web site that points its own domain at 127.0.0.1 (DNS rebinding) is refused."""
         if not super().parse_request():
             return False
+        if PUBLIC:  # online, the host's proxy decides which names reach us
+            return True
         port = self.server.server_address[1]
         if self.headers.get("Host", "") not in (f"localhost:{port}", f"127.0.0.1:{port}"):
             self.send_error(403)
@@ -261,32 +283,52 @@ class H(BaseHTTPRequestHandler):
         origin = self.headers.get("Origin")
         if origin is not None and origin not in ALLOWED:  # browsers always send it across sites: only the app may use the judge
             return self._json(403, {"error": "not allowed"})
+        if PUBLIC and origin is None:  # online, only browsers running the app (they always send Origin)
+            return self._json(403, {"error": "not allowed"})
+        if KEY and self.headers.get("X-Ekraa-Key", "") != KEY:
+            return self._json(403, {"error": "not allowed"})
+        ip = (self.headers.get("X-Forwarded-For", "").split(",")[0].strip() if TRUST_PROXY else "") or self.client_address[0]
+        if PUBLIC and too_many(ip):
+            return self._json(429, {"error": "too many requests, slow down"})
         u = urlparse(self.path); q = parse_qs(u.query)
         if u.path not in ("/analyze", "/judge"): return self._json(404, {"error": "not found"})
         if not state["ready"]: return self._json(503, {"error": "model still loading"})
         try:
             n = int(self.headers.get("Content-Length", 0))
-            if n <= 0 or n > 16000 * 4 * 90: return self._json(400, {"error": "audio must be 0-90 s of 16 kHz float32"})
+            limit = 16000 * 4 * (MAX_SECONDS if PUBLIC else 90)
+            if n <= 0 or n > limit: return self._json(400, {"error": f"audio must be up to {int(limit / 64000)} s of 16 kHz float32"})
+            s, a, w = int(q["s"][0]), int(q["a"][0]), int(q.get("w", ["0"])[0])
+            if not (1 <= s <= 114 and 1 <= a <= 286 and 0 <= w <= 200):
+                return self._json(400, {"error": "bad position"})
             wave = np.frombuffer(self.rfile.read(n), dtype="<f4").copy()
+            if not np.isfinite(wave).all():
+                return self._json(400, {"error": "bad audio"})
+        except (ValueError, KeyError, IndexError):
+            return self._json(400, {"error": "bad request"})
+        if not QUEUE.acquire(blocking=False):
+            return self._json(503, {"error": "busy, try again"})
+        try:
             if u.path == "/judge":
-                s, a, w = int(q["s"][0]), int(q["a"][0]), int(q.get("w", ["0"])[0])
                 moshaf = moshaf_from(q)
                 ref = quran_phonetizer(Aya(s, a).get().uthmani, moshaf, remove_spaces=True)
                 with lock:
                     said = state["model"]([wave], [ref], sampling_rate=16000)[0].phonemes
                 r = strict.judge(said.text, s, a, w, moshaf, said.probs)
             else:
-                r = analyze(int(q["s"][0]), int(q["a"][0]), wave, q)
+                r = analyze(s, a, wave, q)
             self._json(200, r)
         except Exception as e:  # noqa
-            self._json(500, {"error": repr(e)})
+            print("request failed:", repr(e), flush=True)
+            self._json(500, {"error": "could not check this audio" if PUBLIC else repr(e)})
+        finally:
+            QUEUE.release()
 
     def log_message(self, *a): pass
 
 
 def serve():
     threading.Thread(target=load_model, daemon=True).start()
-    srv = ThreadingHTTPServer(("127.0.0.1", PORT), H)
+    srv = ThreadingHTTPServer(("0.0.0.0" if PUBLIC else "127.0.0.1", PORT), H)
     print(f"Tajweed helper on http://127.0.0.1:{PORT} (loading model...)", flush=True)
     srv.serve_forever()
 

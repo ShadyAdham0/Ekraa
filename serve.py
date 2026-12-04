@@ -2,11 +2,11 @@
 Run:  python serve.py   ->  http://localhost:8000"""
 import http.server, socketserver, sys, os, time
 LOG_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'sessions')
-PUBLIC = {".", "index.html", "logo.svg", "logo.png", "css", "js", "data", "fonts", "models", "vendor"}
+PUBLIC = {".", "index.html", "logo.svg", "logo.png", "manifest.webmanifest", "config.json", "css", "js", "data", "fonts", "models", "vendor"}
 
 class H(http.server.SimpleHTTPRequestHandler):
     extensions_map = {**http.server.SimpleHTTPRequestHandler.extensions_map,
-                      ".mjs": "text/javascript", ".js": "text/javascript", ".wasm": "application/wasm",
+                      ".mjs": "text/javascript", ".webmanifest": "application/manifest+json", ".js": "text/javascript", ".wasm": "application/wasm",
                       ".onnx": "application/octet-stream", ".json": "application/json", ".woff2": "font/woff2"}
     def __init__(self, *a, **k):
         super().__init__(*a, directory=os.path.dirname(os.path.abspath(__file__)), **k)

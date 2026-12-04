@@ -678,7 +678,9 @@ function settingsBody(compact) {
     ${Q.surah(1).ayahs[0].e ? sw('translation', 'Show translation', 'In verse-by-verse layout') : ''}
     ${sw('showHeard', 'Show what the AI hears', 'Live transcript while reciting')}
     ${sw('saveAudio', 'Save my recitations', 'Keeps audio of the last 20 sessions on this PC, to check missed mistakes')}
-    ${sw('judge', 'Spelling judge', 'Check each finished ayah for wrong letters and vowels (needs the AI teacher)')}
+    ${sw('judge', 'Spelling judge', 'Checks every word you recite for wrong letters and vowels')}
+    <div class="set"><div class="grow"><b>Judge server</b><div class="mut sm">Leave empty to use the default${location.protocol === 'https:' ? '' : ' (this computer)'}. An online judge must start with https://</div>
+      <input id="judgeUrl" class="field" style="margin-top:8px;width:100%" placeholder="${esc(HELPER)}" value="${esc(S.judgeUrl || '')}" inputmode="url" autocomplete="off" spellcheck="false"></div></div>
     ${sw('sfx', 'Sound effects', 'Chimes for start, finished ayah and mistakes')}
     ${sel('hint', 'Memorize hints', [['first', 'First letter'], ['none', 'Blank']])}
     ${sel('madd', 'Madd length (tajweed check)', [['short', 'Short (2 · 4 · 2)'], ['standard', 'Standard (4 · 4 · 4)'], ['long', 'Long (5 · 5 · 6)']])}
@@ -688,6 +690,13 @@ function settingsBody(compact) {
     ${compact ? '' : sel('goal', 'Daily goal', [[3, '3 ayat'], [5, '5 ayat'], [10, '10 ayat'], [20, '20 ayat'], [50, '50 ayat']])}`;
 }
 function bindSettings(root) {
+  const ju = $('#judgeUrl', root);
+  if (ju) ju.onchange = () => {
+    const v = ju.value.trim().replace(/\/+$/, '');
+    const okUrl = !v || /^https:\/\/[^\s/]+/.test(v) || /^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/.test(v);
+    if (!okUrl) { toast('Use an https:// address (or http://127.0.0.1:PORT on this computer)'); ju.value = S.judgeUrl || ''; return; }
+    S.judgeUrl = v; save(); judgeTarget(); helperStatus().then(st => toast(st?.ready ? 'Judge connected' : st ? 'Judge is starting…' : 'Judge not reachable'));
+  };
   $$('[data-sw]', root).forEach(b => b.onclick = () => { const k = b.dataset.sw; S[k] = !S[k]; b.classList.toggle('on', S[k]); save(); sfx.enabled = S.sfx !== false; if (k === 'sfx' && S.sfx) sfx.start(); if (R) applyLayout(); });
   $$('[data-sel]', root).forEach(s => s.onchange = () => {
     const k = s.dataset.sel, v = s.value; S[k] = ['speed', 'repeat', 'goal'].includes(k) ? +v : v; save(); applyTheme();
@@ -704,10 +713,18 @@ function settingsPage() {
 }
 
 /* ============ AI TAJWEED TEACHER (local Muaalem helper) ============ */
-const HELPER = 'http://127.0.0.1:' + (+new URLSearchParams(location.search).get('judge') || 8765); // ?judge=PORT for testing
+/* Where the judge runs: the online server in config.json (phones, the web version), a server set in Settings, or this
+ * computer (the Windows app). ?judge=PORT or ?judge=URL overrides it for testing. */
+let HELPER = 'http://127.0.0.1:8765', JUDGE_KEY = '';
+function judgeTarget(cfg = {}) {
+  const q = new URLSearchParams(location.search).get('judge');
+  const url = q ? (/^\d+$/.test(q) ? 'http://127.0.0.1:' + q : q) : (S.judgeUrl || cfg.judge || 'http://127.0.0.1:8765');
+  HELPER = url.replace(/\/+$/, ''); JUDGE_KEY = cfg.key || '';
+}
+const judgeFetch = (path, opts = {}) => fetch(HELPER + path, { ...opts, headers: { ...(opts.headers || {}), ...(JUDGE_KEY ? { 'X-Ekraa-Key': JUDGE_KEY } : {}) } });
 const MADD = { short: [2, 4, 2], standard: [4, 4, 4], long: [5, 5, 6] };
 async function helperStatus() {
-  try { const c = new AbortController(); setTimeout(() => c.abort(), 1200); const r = await fetch(HELPER + '/status', { signal: c.signal }); return await r.json(); } catch { return null; }
+  try { const c = new AbortController(); setTimeout(() => c.abort(), 1200); const r = await judgeFetch('/status', { signal: c.signal }); return await r.json(); } catch { return null; }
 }
 function clearTajweedMarks() { R?.els?.forEach(el => { el.classList.remove('tjerr', 'sperr'); el.removeAttribute('data-tj'); }); if (R) R.tj = {}; }
 async function tajweedCard(box) {
@@ -748,7 +765,9 @@ function runJudge(sess) { // one request at a time, in order; resolves when the 
       const [from, to] = sess.queue.shift();
       if (to - from < 5600) continue;
       try {
-        const res = await (await fetch(`${HELPER}/judge?s=${view.s.n}&a=${sess.jp.a}&w=${sess.jp.w}`, { method: 'POST', body: audioSlice(sess, from, to).buffer })).json();
+        let resp; // an online judge may say "busy" or "too many requests": wait a little and try again
+        for (let tries = 0; tries < 4; tries++) { resp = await judgeFetch(`/judge?s=${view.s.n}&a=${sess.jp.a}&w=${sess.jp.w}`, { method: 'POST', body: audioSlice(sess, from, to).buffer }); if (resp.status !== 429 && resp.status !== 503) break; await sleep(1500 * (tries + 1)); }
+        const res = await resp.json();
         if (res.error) throw new Error(res.error);
         if (R !== view || (R.sess && R.sess !== sess)) break;
         applyJudgement(sess, res);
@@ -815,7 +834,7 @@ async function runTajweed(last, out, btn) {
     if (b - a < 16000 * 0.6) continue;
     const pcm = audioSlice(last, a, b);
     try {
-      const r = await fetch(`${HELPER}/analyze?s=${R.s.n}&a=${ay.i}&monfasel=${preset[0]}&mottasel=${preset[1]}&aared=${preset[2]}`, { method: 'POST', body: pcm.buffer.slice(pcm.byteOffset, pcm.byteOffset + pcm.byteLength) });
+      const r = await judgeFetch(`/analyze?s=${R.s.n}&a=${ay.i}&monfasel=${preset[0]}&mottasel=${preset[1]}&aared=${preset[2]}`, { method: 'POST', body: pcm.buffer.slice(pcm.byteOffset, pcm.byteOffset + pcm.byteLength) });
       const j = await r.json(); if (j.error) throw new Error(j.error); results.push({ ai, ...j });
     } catch (e) { results.push({ ai, error: String(e.message || e) }); }
   }
@@ -852,6 +871,7 @@ function paintTajweed(results) {
 
 /* ============ boot ============ */
 (async () => {
+  judgeTarget(await fetch('config.json', { cache: 'no-store' }).then(r => (r.ok ? r.json() : {})).catch(() => ({})));
   try { await Q.load(); } catch (e) { view.innerHTML = '<div class="loading">Could not load Quran data. Run <code>python tools/build_data.py</code> once, then start the app with <code>python serve.py</code>.</div>'; console.error(e); return; }
   window.__app = { Q, rec, get R() { return R; }, D };
   router();

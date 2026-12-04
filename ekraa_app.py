@@ -5,7 +5,7 @@ import http.server, socketserver, sys, os, threading, subprocess, urllib.request
 PORT = 8000
 LOG_DIR = os.path.join(os.environ.get("LOCALAPPDATA", "."), "Ekraa", "sessions")  # text-only recordings of recitation sessions (for debugging the tracker)
 URL = f"http://127.0.0.1:{PORT}/"
-PUBLIC = {".", "index.html", "logo.svg", "logo.png", "css", "js", "data", "fonts", "models", "vendor"}
+PUBLIC = {".", "index.html", "logo.svg", "logo.png", "manifest.webmanifest", "config.json", "css", "js", "data", "fonts", "models", "vendor"}
 FROZEN = getattr(sys, "frozen", False)
 RES = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))  # where index.html, js/, models/ ... live
 EXE_DIR = os.path.dirname(sys.executable) if FROZEN else RES
@@ -13,7 +13,7 @@ EXE_DIR = os.path.dirname(sys.executable) if FROZEN else RES
 
 class H(http.server.SimpleHTTPRequestHandler):
     extensions_map = {**http.server.SimpleHTTPRequestHandler.extensions_map,
-                      ".mjs": "text/javascript", ".js": "text/javascript", ".wasm": "application/wasm",
+                      ".mjs": "text/javascript", ".webmanifest": "application/manifest+json", ".js": "text/javascript", ".wasm": "application/wasm",
                       ".onnx": "application/octet-stream", ".json": "application/json", ".woff2": "font/woff2"}
 
     def __init__(self, *a, **k):

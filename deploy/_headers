@@ -1,0 +1,5 @@
+# Static hosting of the app (Cloudflare Pages / Netlify): copy this file into the published folder.
+# These two headers let the speech model use several threads; without them it still works, only slower.
+/*
+  Cross-Origin-Opener-Policy: same-origin
+  Cross-Origin-Embedder-Policy: credentialless

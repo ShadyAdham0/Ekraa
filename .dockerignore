@@ -1,0 +1,10 @@
+models/judge/*.fp32*
+helper/.venv
+build
+dist
+dist_new
+sessions
+*.wav
+*.log
+.git
+node_modules
