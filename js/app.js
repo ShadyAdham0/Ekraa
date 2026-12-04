@@ -244,7 +244,7 @@ function setMode(m, silent) {
   setHeard(m === 'listen' ? 'Press play to listen' : m === 'memorize' ? 'Recite from memory — words appear as you say them' : 'Tap the microphone and recite', true);
   $('#ls').innerHTML = '';
 }
-function resetWords(from = 0) { R.els.forEach((el, i) => { if (i >= from) { el.classList.remove('ok', 'heard', 'letter', 'wrong', 'skip', 'sperr', 'now', 'peek', 'playing'); el.removeAttribute('data-h'); el.removeAttribute('data-j'); } }); }
+function resetWords(from = 0) { R.els.forEach((el, i) => { if (i >= from) { el.classList.remove('ok', 'wait', 'letter', 'wrong', 'skip', 'sperr', 'now', 'peek', 'playing'); el.removeAttribute('data-h'); el.removeAttribute('data-j'); } }); }
 function drawMic() {
   const on = !!R.sess?.active, listen = R.mode === 'listen', playing = !!R.listen;
   $('#mw').classList.toggle('on', on); $('#mic').innerHTML = ic(listen ? (playing ? 'pause' : 'play') : (on ? 'stop' : 'mic'));
@@ -478,8 +478,8 @@ function paintChanges(changed) {
   for (const e of changed) {
     const el = R.els[e]; if (!el || el.dataset.j) continue; const st = tr.st[e]; // words the judge has ruled on keep its ruling
     const was = el.classList.contains('letter') || el.classList.contains('wrong') || el.classList.contains('skip');
-    el.classList.remove('ok', 'heard', 'letter', 'wrong', 'skip');
-    if (R.sess?.judgeOn) { if (st !== ST.PENDING) el.classList.add('heard'); el.removeAttribute('data-h'); continue; } // the judge decides every colour; until then a word is only 'heard'
+    el.classList.remove('ok', 'wait', 'letter', 'wrong', 'skip');
+    if (R.sess?.judgeOn) { if (st !== ST.PENDING) el.classList.add('wait'); el.removeAttribute('data-h'); continue; } // the judge decides every colour; until then a word is only 'wait'
     if (st === ST.OK) el.classList.add('ok');
     else if (st === ST.LETTER) { el.classList.add('letter'); if (tr.heard[e]) el.dataset.h = tr.heard[e]; else el.removeAttribute('data-h'); }
     else if (st === ST.WRONG) { el.classList.add('wrong'); el.dataset.h = tr.heard[e]; }
@@ -558,7 +558,7 @@ async function stopSession(silent) {
     if (sess.seg !== null) { sess.queue.push([sess.seg, sess.samples]); sess.seg = null; }
     if (sess.queue.length || sess.working) { setHeard('Checking your recitation…', true); paintChanges([...Array(R.E.length).keys()].filter(i => i >= tr.start && i <= tr.last)); await Promise.race([runJudge(sess), sleep(90000)]); }
     // what the judge did not hear is neither right nor wrong: don't count it as correct
-    for (let e = tr.start; e <= tr.last; e++) if (tr.st[e] === ST.OK && R.els[e] && !R.els[e].dataset.j) { tr.st[e] = ST.PENDING; R.els[e].classList.remove('ok'); R.els[e].classList.add('heard'); }
+    for (let e = tr.start; e <= tr.last; e++) if (tr.st[e] === ST.OK && R.els[e] && !R.els[e].dataset.j) { tr.st[e] = ST.PENDING; R.els[e].classList.remove('ok'); R.els[e].classList.add('wait'); }
   }
   if (!R || !$('#mic')) return;
   paintChanges([...Array(R.E.length).keys()].filter(i => i >= tr.start && i <= tr.last && !(S.judge && sess.judgeOn && tr.st[i] === ST.PENDING)));
@@ -760,7 +760,7 @@ function applyJudgement(sess, res) {
   for (const v of res.words) {
     const k = kOf(v.a, v.w), el = R.els[k]; if (k < 0 || !el) continue;
     if (el.dataset.j && tr.st[k] >= ST.LETTER && v.ok) continue; // a mistake already made stays, even if the word is read right later
-    el.classList.remove('ok', 'heard', 'letter', 'wrong', 'skip', 'sperr'); el.removeAttribute('data-h'); el.dataset.j = '1';
+    el.classList.remove('ok', 'wait', 'letter', 'wrong', 'skip', 'sperr'); el.removeAttribute('data-h'); el.dataset.j = '1';
     tr.fin[k] = 1; tr.st[k] = v.ok ? ST.OK : ST.LETTER; tr.heard[k] = '';
     if (v.ok) { el.classList.add('ok'); delete R.tj[k]; el.removeAttribute('data-tj'); }
     else if (v.soft) { el.classList.add('letter'); R.tj[k] = [`The ${v.letters[0]} sounded light, like ${v.letters[1]}. Raise the back of your tongue.`]; el.dataset.tj = R.tj[k][0]; } // yellow: a heavy letter said lightly
@@ -768,7 +768,7 @@ function applyJudgement(sess, res) {
     else { bad++; el.classList.add('sperr'); R.tj[k] = [v.heard ? 'It did not sound as written here' : 'This word was not heard']; el.dataset.tj = R.tj[k][0]; }
     if (k > tr.last && sess.active) tr.last = k;
   }
-  for (const v of res.skipped || []) { const k = kOf(v.a, v.w), el = R.els[k]; if (el && !el.dataset.j) { el.classList.remove('ok', 'heard'); el.classList.add('skip'); tr.st[k] = ST.SKIPPED; tr.fin[k] = 1; } }
+  for (const v of res.skipped || []) { const k = kOf(v.a, v.w), el = R.els[k]; if (el && !el.dataset.j) { el.classList.remove('ok', 'wait'); el.classList.add('skip'); tr.st[k] = ST.SKIPPED; tr.fin[k] = 1; } }
   if (res.next) sess.jp = res.next;
   if (bad) sfx.mistake();
   if (sess.active) updateStats();

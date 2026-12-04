@@ -140,9 +140,9 @@ svg.i{width:22px;height:22px;stroke:currentColor;fill:none;stroke-width:1.9;stro
 .w.playing{background:var(--brandSoft)}
 .taj .w i[class^=r-]{}
 /* memorize: hide upcoming words */
-.mem .w:not(.ok):not(.heard):not(.sperr):not(.wrong):not(.letter):not(.skip):not(.peek){color:transparent!important;background:var(--surface2);box-shadow:none}
-.mem .w:not(.ok):not(.heard):not(.sperr):not(.wrong):not(.letter):not(.skip):not(.peek) i{color:transparent!important}
-.mem.hint .w:not(.ok):not(.heard):not(.sperr):not(.wrong):not(.letter):not(.skip):not(.peek)::before{content:attr(data-f);position:absolute;inset:0;display:grid;place-items:center;color:var(--mut);font-size:.8em}
+.mem .w:not(.ok):not(.wait):not(.sperr):not(.wrong):not(.letter):not(.skip):not(.peek){color:transparent!important;background:var(--surface2);box-shadow:none}
+.mem .w:not(.ok):not(.wait):not(.sperr):not(.wrong):not(.letter):not(.skip):not(.peek) i{color:transparent!important}
+.mem.hint .w:not(.ok):not(.wait):not(.sperr):not(.wrong):not(.letter):not(.skip):not(.peek)::before{content:attr(data-f);position:absolute;inset:0;display:grid;place-items:center;color:var(--mut);font-size:.8em}
 .mem .w.now:not(.ok){background:var(--goldSoft)}
 
 /* dock */
@@ -221,8 +221,8 @@ svg.i{width:22px;height:22px;stroke:currentColor;fill:none;stroke-width:1.9;stro
 .spin{width:28px;height:28px;border:3px solid var(--line);border-top-color:var(--brand);border-radius:50%;animation:sp .8s linear infinite}
 @keyframes sp{to{transform:rotate(360deg)}}
 
-.w.heard{box-shadow:0 2px 0 var(--line)}
-.mem .w.heard{color:inherit!important;background:none}
+.w.wait{box-shadow:0 2px 0 var(--line)}
+.mem .w.wait{color:inherit!important;background:none}
 .w.sperr{background:var(--badBg)!important;box-shadow:0 2px 0 var(--bad)!important;color:var(--bad)!important}.w.sperr i{color:inherit!important}
 .w.tjerr{text-decoration:underline dotted var(--warn) 3px;text-underline-offset:9px}
 code{background:var(--surface2);padding:1px 6px;border-radius:6px;font-size:.9em}
