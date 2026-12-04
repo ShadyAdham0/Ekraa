@@ -104,8 +104,13 @@ def start_helper():
             import server as judge_server
             threading.Thread(target=judge_server.serve, daemon=True).start()
             return None
-        except Exception as e:  # fall back to a helper folder with its own Python
-            print("built-in judge failed:", e)
+        except Exception:  # fall back to a helper folder with its own Python; keep the reason for troubleshooting
+            import traceback
+            try:
+                d = os.path.join(os.environ.get("LOCALAPPDATA", EXE_DIR), "Ekraa"); os.makedirs(d, exist_ok=True)
+                open(os.path.join(d, "judge-error.txt"), "w", encoding="utf-8").write(traceback.format_exc())
+            except OSError:
+                pass
     cands = [os.environ.get("TARTEEL_HELPER", ""), os.path.join(EXE_DIR, "helper"), os.path.join(EXE_DIR, "..", "helper"), r"D:\tarteel\helper"]
     for d in cands:
         py = os.path.join(d, ".venv", "Scripts", "python.exe") if d else ""

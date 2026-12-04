@@ -9,18 +9,24 @@
   replacement for a proficient, authorized teacher (the Quran Muaalem licence requires this notice).
 - `tools/` has the offline benchmark for the tracker: `node tools/eval.mjs`.
 
-## Setup of the optional judge and tajweed teacher
+## The judge (spelling check)
+
+The judge is the Muaalem model (obadx/muaalem-model-v3_2, MIT) exported to an int8 ONNX file of about 611 MB, run with
+onnxruntime, without PyTorch. The file is too large for GitHub, so create it once:
 
     python -m venv helper\.venv
-    helper\.venv\Scripts\pip install -r helper
-equirements.txt
+    helper\.venv\Scripts\pip install -r helperequirements.txt      # torch + the model, only needed for the export
+    python tools\export_judge.py                                       # writes models\judge\judge.int8.onnx
 
-The model (about 2.4 GB) downloads on first start.
+The Windows app (below) includes the judge and needs nothing else. For development, `python helper\server.py` runs it
+with a Python that has onnxruntime, numpy, quran-transcript and diff-match-patch.
 
 ## Windows app
 
-    pip install pyinstaller pywebview
-    python -m PyInstaller --noconfirm ekraa.spec     # -> dist\Ekraa\Ekraa.exe
+    pip install pyinstaller pywebview onnxruntime
+    # copy the judge's packages from helper\.venv into build\judgepkgs:
+    #   Levenshtein rapidfuzz fuzzysearch xmltodict.py diff_match_patch quran_transcript
+    python -m PyInstaller --noconfirm ekraa.spec     # -> dist\Ekraa\Ekraa.exe (about 770 MB with the judge)
 
 ## Third-party material
 
