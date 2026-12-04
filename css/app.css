@@ -60,8 +60,18 @@ svg.i{width:22px;height:22px;stroke:currentColor;fill:none;stroke-width:1.9;stro
 .pill.gold{background:var(--goldSoft);color:var(--gold)}
 .pill.warn{background:var(--warnBg);color:var(--warn)}
 .grid{display:grid;gap:14px}
-.g2{grid-template-columns:repeat(2,1fr)}.g4{grid-template-columns:repeat(4,1fr)}
-@media(max-width:560px){.g4{grid-template-columns:repeat(2,1fr)}}
+.g2{grid-template-columns:repeat(2,minmax(0,1fr))}.g4{grid-template-columns:repeat(4,minmax(0,1fr))}
+@media(max-width:560px){.g4{grid-template-columns:repeat(2,minmax(0,1fr))}.g2{grid-template-columns:minmax(0,1fr)}}
+/* phones: the reader's controls take two rows (modes on top, then previous / microphone / next) */
+@media(max-width:480px){
+  :root{--dock:178px}
+  .dctl{flex-wrap:wrap;justify-content:center;column-gap:18px;row-gap:8px}
+  .modeseg{order:-1;width:100%;justify-content:center}
+  .modeseg button{flex:1}
+  .dctl>.row{display:contents}
+  #pa{order:1}#mw{order:2}#na{order:3}
+  .ib{width:44px;height:44px}
+}
 .sect{margin:26px 0 12px;font-size:13px;letter-spacing:.06em;text-transform:uppercase;color:var(--mut);font-weight:700;display:flex;justify-content:space-between;align-items:center}
 .sect a{text-transform:none;letter-spacing:0;color:var(--brand);text-decoration:none;font-weight:600}
 

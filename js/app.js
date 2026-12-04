@@ -96,7 +96,7 @@ function renderNav() {
   }).join('');
 }
 async function router() {
-  closeSheet(); await teardown(); renderNav();
+  closeSheet(); $('#toast')?.classList.remove('on'); await teardown(); renderNav(); // a hint from the last page must not follow you
   const h = (location.hash || '#/').slice(2).split('/');
   const page = h[0] || 'home';
   view.scrollTop = 0;
@@ -156,7 +156,7 @@ function quranIndex() {
     <div id="ql"></div></div>`;
   const draw = () => {
     const f = $('#qs').value.trim().toLowerCase(); let h = '';
-    if (qTab === 'surah') h = Q.surahs.filter(s => !f || s.en.toLowerCase().includes(f) || s.tr.toLowerCase().includes(f) || s.ar.includes($('#qs').value.trim()) || String(s.n) === f).map(srow).join('');
+    if (qTab === 'surah') h = Q.surahs.filter(s => !f || s.en.toLowerCase().includes(f) || s.tr.toLowerCase().includes(f) || nameHit(s, f) || s.ar.includes($('#qs').value.trim()) || String(s.n) === f).map(srow).join('');
     else if (qTab === 'juz') {
       const starts = {}; Q.flat.forEach(a => { if (!starts[a.j]) starts[a.j] = a; });
       h = Object.values(starts).map(a => `<a class="srow" href="#/read/${a.s}/${a.i}"><div class="snum"><span>${a.j}</span></div><div class="grow"><b>Juz ${a.j}</b><div class="mut sm">Starts at ${esc(Q.surah(a.s).en)} · ayah ${a.i}</div></div></a>`).join('');
@@ -209,7 +209,7 @@ function reader(sn, an, mode0) {
   document.addEventListener('keydown', key);
   teardownFns.push(async () => { document.removeEventListener('keydown', key); stopListen(); await stopSession(true); R = null; });
   selectAyah(R.sel, true, true);
-  if (mode0 === 'recite' || mode0 === 'memorize') setTimeout(() => toast('Tap the microphone and start reciting'), 400);
+  if (mode0 === 'recite' || mode0 === 'memorize') { const here = location.hash; setTimeout(() => { if (location.hash === here && !R?.sess?.active) toast('Tap the microphone and start reciting'); }, 400); }
 }
 function applyLayout() {
   const mf = $('#mf'); if (!mf) return;
@@ -458,6 +458,9 @@ function cutAtPause() { // the repeat usually starts after a short pause: keep o
 const ISTIADHA = 'اعوذ بالله من الشيطن الرجيم'.split(' ').map(normWord), BISMILLAH = 'بسم الله الرحمن الرحيم'.split(' ').map(normWord);
 /** Remove a spoken opening from the start of the transcript. Optional: nothing is marked if it is left out.
  *  The bismillah before a surah (not al-Fatiha, where it is ayah 1, nor at-Tawbah) is shown as read when it is heard. */
+/** loose match for surah names typed in Latin letters: "ikhlas" finds Al-Ikhlaas, "fatiha" finds Al-Faatiha */
+const nameKey = t => t.toLowerCase().replace(/^(al|an|ar|as|at|ad|adh|ash|az)[- ]/, '').replace(/[^a-z]/g, '').replace(/ee/g, 'i').replace(/oo/g, 'u').replace(/([aeiou])\1+/g, '$1').replace(/h(?=$)/, '');
+const nameHit = (s, q) => { const k = nameKey(q); return !!k && (nameKey(s.en).includes(k) || nameKey(s.tr).includes(k)); };
 function stripOpening(sess, text, headCut) {
   const tr = sess.tr; if (tr.last >= tr.start + 8) return text;
   const bism = R.s.n !== 1 && R.s.n !== 9 && sess.startAi === 0;
@@ -617,7 +620,7 @@ function searchPage() {
   $('#sq').oninput = e => {
     const v = e.target.value.trim(); if (!v) { $('#sres').innerHTML = ''; return; }
     if (/[؀-ۿ]/.test(v)) hits(Q.search(v.split(/\s+/).map(normWord).join(' ')));
-    else { const q = v.toLowerCase(), names = new Set(Q.surahs.filter(s => s.en.toLowerCase().includes(q) || s.tr.toLowerCase().includes(q)).map(s => s.n)); hits(Q.flat.filter(a => (a.i === 1 && names.has(a.s)) || (a.e && a.e.toLowerCase().includes(q))).slice(0, 10).map(a => ({ ayah: a }))); } // surah names; translation text only if the data has one
+    else { const q = v.toLowerCase(), names = new Set(Q.surahs.filter(s => nameHit(s, q)).map(s => s.n)); hits(Q.flat.filter(a => (a.i === 1 && names.has(a.s)) || (a.e && a.e.toLowerCase().includes(q))).slice(0, 10).map(a => ({ ayah: a }))); } // surah names; translation text only if the data has one
   };
   const stop = () => { if (!live) return; live.stop = true; clearInterval(live.timer); try { live.mic.stop(); } catch {} live = null; $('#orb').style.setProperty('--lvl', 0); };
   teardownFns.push(stop);
