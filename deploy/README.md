@@ -24,20 +24,6 @@ memory and 1-2 CPU cores; each check of a few words takes about 1-3 s. Settings 
 
 The host must provide HTTPS. The server keeps no audio and writes no recordings.
 
-### On Fly.io
-
-`fly.toml` in the project folder is ready. Once:
-
-1. Install flyctl (https://fly.io/docs/flyctl/install/) and sign in: `fly auth login` (Fly asks for a payment card).
-2. Pick a free app name and put it in `fly.toml` (`app = "..."`), then `fly apps create <that name>`.
-3. Set `EKRAA_ORIGINS` in `fly.toml` to the address of your app (step 2 below).
-4. Optional: `fly secrets set EKRAA_KEY=some-long-random-text` and put the same value in the app's `config.json`.
-5. `fly deploy` from the project folder. It uploads the folder, including the 611 MB model, and builds on Fly.
-
-The judge is then at `https://<app name>.fly.dev`; check it with `https://<app name>.fly.dev/status`.
-It sleeps when nobody uses it and wakes on the next request (the first check after a pause takes 10-20 s).
-Size: 2 shared CPUs and 2 GB of memory. Fly bills by usage; see their pricing page for the current rates.
-
 ## 2. The app
 
 Publish these files on an HTTPS static host (Cloudflare Pages, Netlify, GitHub Pages):
