@@ -397,7 +397,7 @@ async function startSession(ai) {
   }
   drawMic(); setHeard(R.mode === 'memorize' ? 'Listening… recite from memory' : 'Listening… start reciting', true);
   paintNow();
-  if (S.judge) helperStatus().then(st => { sess.judgeOn = !!st?.ready; if (!st?.ready) toast(st ? 'Spelling judge is still loading…' : 'Spelling judge is not running — mistakes in spelling will be missed'); });
+  if (S.judge) helperStatus().then(st => { sess.judgeOn = !!st?.ready; if (!st?.ready) toast(st ? 'Spelling judge is still loading…' : 'Spelling judge is off: download it in Settings to check every word'); });
   sess.timer = setInterval(() => pass(sess), 90);
 }
 async function pass(sess) {
@@ -679,6 +679,8 @@ function settingsBody(compact) {
     ${sw('showHeard', 'Show what the AI hears', 'Live transcript while reciting')}
     ${sw('saveAudio', 'Save my recitations', 'Keeps audio of the last 20 sessions on this PC, to check missed mistakes')}
     ${sw('judge', 'Spelling judge', 'Checks every word you recite for wrong letters and vowels')}
+    <div class="set"><div class="grow"><b>Judge on this device</b><div class="mut sm" id="djInfo">Checks your recitation without internet once downloaded (about 611 MB, needs about 1 GB of free memory).</div>
+      <div class="row" style="margin-top:8px;gap:8px"><button class="btn sm" id="djGet">Download</button><button class="btn sm ghost" id="djDel" hidden>Remove</button></div></div></div>
     <div class="set"><div class="grow"><b>Judge server</b><div class="mut sm">Leave empty to use the default${location.protocol === 'https:' ? '' : ' (this computer)'}. An online judge must start with https://</div>
       <input id="judgeUrl" class="field" style="margin-top:8px;width:100%" placeholder="${esc(HELPER)}" value="${esc(S.judgeUrl || '')}" inputmode="url" autocomplete="off" spellcheck="false"></div></div>
     ${sw('sfx', 'Sound effects', 'Chimes for start, finished ayah and mistakes')}
@@ -690,6 +692,19 @@ function settingsBody(compact) {
     ${compact ? '' : sel('goal', 'Daily goal', [[3, '3 ayat'], [5, '5 ayat'], [10, '10 ayat'], [20, '20 ayat'], [50, '50 ayat']])}`;
 }
 function bindSettings(root) {
+  const djInfo = $('#djInfo', root), djGet = $('#djGet', root), djDel = $('#djDel', root);
+  const djShow = async () => { if (!djGet || !navigator.storage?.getDirectory) { if (djInfo) djInfo.textContent = 'This browser cannot keep the judge on the device.'; return; } const d = await dev('status'); djGet.hidden = d.stored; djDel.hidden = !d.stored; if (d.stored) djInfo.textContent = 'Downloaded. Used when no judge runs on this computer or at a server address.'; };
+  if (djGet) {
+    djShow();
+    djGet.onclick = async () => {
+      djGet.disabled = true; navigator.storage?.persist?.(); // ask the browser to keep it
+      const r = await Promise.race([dev('load', {}, p => { djInfo.textContent = p.downloading !== undefined ? `Downloading… ${Math.round(p.downloading * 100)}%` : 'Preparing the judge…'; }), sleep(10 * 60e3).then(() => ({ ok: false, error: 'this device took too long to prepare it' }))]);
+      djGet.disabled = false;
+      if (!r.ok) { djInfo.textContent = 'Could not download: ' + r.error; return; }
+      toast('Spelling judge ready on this device'); djShow();
+    };
+    djDel.onclick = async () => { await dev('forget'); toast('Removed the judge from this device'); djInfo.textContent = 'Removed. Download it again to check every word without a server.'; djShow(); };
+  }
   const ju = $('#judgeUrl', root);
   if (ju) ju.onchange = () => {
     const v = ju.value.trim().replace(/\/+$/, '');
@@ -715,23 +730,49 @@ function settingsPage() {
 /* ============ AI TAJWEED TEACHER (local Muaalem helper) ============ */
 /* Where the judge runs: the online server in config.json (phones, the web version), a server set in Settings, or this
  * computer (the Windows app). ?judge=PORT or ?judge=URL overrides it for testing. */
-let HELPER = 'http://127.0.0.1:8765', JUDGE_KEY = '';
+let HELPER = 'http://127.0.0.1:8765', JUDGE_KEY = '', JUDGE_MODEL = '';
 function judgeTarget(cfg = {}) {
   const q = new URLSearchParams(location.search).get('judge');
   const url = q ? (/^\d+$/.test(q) ? 'http://127.0.0.1:' + q : q) : (S.judgeUrl || cfg.judge || 'http://127.0.0.1:8765');
-  HELPER = url.replace(/\/+$/, ''); JUDGE_KEY = cfg.key || '';
+  HELPER = url.replace(/\/+$/, ''); JUDGE_KEY = cfg.key || ''; if (cfg.judgeModel) JUDGE_MODEL = cfg.judgeModel;
 }
 const judgeFetch = (path, opts = {}) => fetch(HELPER + path, { ...opts, headers: { ...(opts.headers || {}), ...(JUDGE_KEY ? { 'X-Ekraa-Key': JUDGE_KEY } : {}) } });
 const MADD = { short: [2, 4, 2], standard: [4, 4, 4], long: [5, 5, 6] };
-async function helperStatus() {
+/* The judge on this device (phones, or a computer without the Windows app): a worker with the model kept in the
+ * browser's storage. Used when no judge answers on this computer or at a server address. */
+let devWorker = null, devSeq = 0; const devWait = new Map();
+function dev(type, data = {}, onProgress) {
+  if (!devWorker) {
+    devWorker = new Worker(new URL('./judge-worker.js', import.meta.url), { type: 'module' });
+    devWorker.onmessage = e => { const w = devWait.get(e.data.id); if (!w) return; if (e.data.progress) { w.onProgress?.(e.data.progress); return; } devWait.delete(e.data.id); w.resolve(e.data); };
+  }
+  const id = ++devSeq;
+  return new Promise(resolve => { devWait.set(id, { resolve, onProgress }); devWorker.postMessage({ id, type, model: JUDGE_MODEL, ...data }, data.wave ? [data.wave.buffer] : []); });
+}
+let judgeWhere = null; // 'server' (this computer's app or an online judge) | 'device'
+async function judgeServerStatus() {
   try { const c = new AbortController(); setTimeout(() => c.abort(), 1200); const r = await judgeFetch('/status', { signal: c.signal }); return await r.json(); } catch { return null; }
+}
+async function helperStatus() {
+  const st = await judgeServerStatus();
+  if (st) { judgeWhere = 'server'; return st; }
+  if (!navigator.storage?.getDirectory) return null;
+  const d = await dev('status');
+  if (d.stored) { judgeWhere = 'device'; return { ok: true, ready: true, device: 'this device', onDevice: true }; }
+  judgeWhere = null; return null;
+}
+async function judgePiece(s, a, w, pcm) {
+  if (judgeWhere === 'device') { const r = await dev('judge', { wave: pcm, s, a, w }); if (!r.ok) throw new Error(r.error); return r.result; }
+  let resp; // an online judge may say "busy" or "too many requests": wait a little and try again
+  for (let tries = 0; tries < 4; tries++) { resp = await judgeFetch(`/judge?s=${s}&a=${a}&w=${w}`, { method: 'POST', body: pcm.buffer }); if (resp.status !== 429 && resp.status !== 503) break; await sleep(1500 * (tries + 1)); }
+  return resp.json();
 }
 function clearTajweedMarks() { R?.els?.forEach(el => { el.classList.remove('tjerr', 'sperr'); el.removeAttribute('data-tj'); }); if (R) R.tj = {}; }
 async function tajweedCard(box) {
   if (!box) return;
   const draw = html => { if (box.isConnected) box.innerHTML = html; };
   const adv = '<div class="mut" style="font-size:11px;margin-top:10px;line-height:1.4">AI advisory: this teacher is an AI model that may make mistakes. It is for assistance only and must not be relied upon. It is not a replacement for a proficient, authorized teacher, because the Quran is only received through oral transmission (mushafahah).</div>';
-  const st = await helperStatus();
+  const st0 = await helperStatus(), st = st0?.onDevice ? null : st0; // the madd / ghunnah teacher needs the full judge (Windows app or a server)
   const last = R?.last;
   if (!last || !last.counted.length) { draw(`<b>AI tajweed teacher</b><div class="mut sm">Recite at least one full ayah to enable the check.</div>`); return; }
   if (!st) { draw(`<b>AI tajweed teacher</b><div class="mut sm" style="margin:4px 0 8px">Checks elongation (madd), nasal sounds (ghunnah), letters and vowels with the Muaalem model. It runs on your computer — start it with <code>python serve.py --tajweed</code> (or <code>helper\\run-helper.bat</code>), then reopen this summary.</div>${adv}`); return; }
@@ -765,9 +806,7 @@ function runJudge(sess) { // one request at a time, in order; resolves when the 
       const [from, to] = sess.queue.shift();
       if (to - from < 5600) continue;
       try {
-        let resp; // an online judge may say "busy" or "too many requests": wait a little and try again
-        for (let tries = 0; tries < 4; tries++) { resp = await judgeFetch(`/judge?s=${view.s.n}&a=${sess.jp.a}&w=${sess.jp.w}`, { method: 'POST', body: audioSlice(sess, from, to).buffer }); if (resp.status !== 429 && resp.status !== 503) break; await sleep(1500 * (tries + 1)); }
-        const res = await resp.json();
+        const res = await judgePiece(view.s.n, sess.jp.a, sess.jp.w, audioSlice(sess, from, to));
         if (res.error) throw new Error(res.error);
         if (R !== view || (R.sess && R.sess !== sess)) break;
         applyJudgement(sess, res);
@@ -871,6 +910,7 @@ function paintTajweed(results) {
 
 /* ============ boot ============ */
 (async () => {
+  if ('serviceWorker' in navigator && !navigator.webdriver) navigator.serviceWorker.register('sw.js').catch(() => {}); // works offline after the first visit
   judgeTarget(await fetch('config.json', { cache: 'no-store' }).then(r => (r.ok ? r.json() : {})).catch(() => ({})));
   try { await Q.load(); } catch (e) { view.innerHTML = '<div class="loading">Could not load Quran data. Run <code>python tools/build_data.py</code> once, then start the app with <code>python serve.py</code>.</div>'; console.error(e); return; }
   window.__app = { Q, rec, get R() { return R; }, D };

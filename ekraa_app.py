@@ -5,7 +5,7 @@ import http.server, socketserver, sys, os, threading, subprocess, urllib.request
 PORT = 8000
 LOG_DIR = os.path.join(os.environ.get("LOCALAPPDATA", "."), "Ekraa", "sessions")  # text-only recordings of recitation sessions (for debugging the tracker)
 URL = f"http://127.0.0.1:{PORT}/"
-PUBLIC = {".", "index.html", "logo.svg", "logo.png", "manifest.webmanifest", "config.json", "css", "js", "data", "fonts", "models", "vendor"}
+PUBLIC = {".", "index.html", "logo.svg", "logo.png", "manifest.webmanifest", "config.json", "sw.js", "css", "js", "data", "fonts", "models", "vendor"}
 FROZEN = getattr(sys, "frozen", False)
 RES = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))  # where index.html, js/, models/ ... live
 EXE_DIR = os.path.dirname(sys.executable) if FROZEN else RES

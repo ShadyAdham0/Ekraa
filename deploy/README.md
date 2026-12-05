@@ -1,40 +1,38 @@
-# Running Ekraa online (phones and the web)
+# Ekraa on phones: everything runs on the user's device
 
-Two parts: the **app** (static files, any HTTPS host) and the **judge** (a small server, 611 MB model, about 1 GB RAM).
+The app is a website that installs to the home screen. Once opened it works offline, and the spelling judge runs on
+the phone itself: nothing is sent to a server. No judge server is needed.
 
-## 1. The judge server
+## What runs where
 
-Build the image from the project folder (needs `models/judge/judge.int8.onnx`, made by `tools/export_judge.py`,
-or a download link to it in `MODEL_URL`):
+| Part | Size | Runs |
+|---|---|---|
+| App (pages, fonts, runtime) | ~12 MB | phone, kept offline by `sw.js` |
+| Live follower model | 36 MB | phone (`js/asr.js`) |
+| Quran text and reference sounds | ~5 MB | phone (`data/quran.json`, `data/phonemes.json`) |
+| Spelling judge model | 611 MB, downloaded once from Settings | phone (`js/judge-worker.js`) |
 
-    docker build -f deploy/Dockerfile -t ekraa-judge .
-    docker build -f deploy/Dockerfile --build-arg MODEL_URL=https://.../judge.int8.onnx -t ekraa-judge .
+The judge needs about 1 GB of free memory; on older phones it may be slow or fail to load, and the app then works
+without it (the live follower still runs). The Windows app keeps using its built-in judge.
 
-Run it on any host that runs a container (Fly.io, Railway, Render, Google Cloud Run, a VPS). It needs about 1 GB of
-memory and 1-2 CPU cores; each check of a few words takes about 1-3 s. Settings (environment variables):
+## Publishing
 
-| Variable | What it does |
-|---|---|
-| `EKRAA_ORIGINS` | **Required.** The app's address, e.g. `https://ekraa.example.com` (comma-separated). Only pages from there may use the judge. |
-| `EKRAA_KEY` | Optional shared key; put the same value in the app's `config.json`. It keeps casual callers out, it is not a secret (anyone can read the app). |
-| `EKRAA_PER_MINUTE` | Requests per minute from one address (default 90). |
-| `EKRAA_MAX_SECONDS` | Longest audio per request (default 30). |
-| `EKRAA_QUEUE` | Requests allowed to wait for the model (default 6); more get "busy, try again". |
-| `PORT` | Port to listen on (default 8080 in the image). |
+1. Create the data: `python tools/build_data.py` and `helper\.venv\Scripts\python.exe tools/build_phonemes.py`.
+2. Publish on an HTTPS static host (Cloudflare Pages, Netlify, GitHub Pages):
+   `index.html logo.svg logo.png manifest.webmanifest sw.js css/ js/ fonts/ vendor/ data/ models/quran-asr-small.int8.onnx models/tokens.txt models/judge/phonemes.json`
+   plus `deploy/_headers` copied into the published folder (lets the models use several threads).
+3. The 611 MB judge model is larger than most static hosts allow for one file. Put `models/judge/judge.int8.onnx`
+   on storage that allows large files and cross-origin downloads (for example a Hugging Face model repository or
+   Cloudflare R2), and give its link in a `config.json` next to `index.html`:
 
-The host must provide HTTPS. The server keeps no audio and writes no recordings.
+       { "judgeModel": "https://.../judge.int8.onnx" }
 
-## 2. The app
+On a phone: open the site in Chrome (Android) or Safari (iPhone), choose "Add to Home screen", then in Settings tap
+"Download" under "Judge on this device".
 
-Publish these files on an HTTPS static host (Cloudflare Pages, Netlify, GitHub Pages):
-`index.html logo.svg logo.png manifest.webmanifest css/ js/ fonts/ models/quran-asr-small.int8.onnx models/tokens.txt vendor/`
-plus `data/quran.json` (create it with `python tools/build_data.py`; see the Quran text terms in the main README),
-plus `deploy/_headers` (copy into the published folder) and a `config.json` made from `deploy/config.example.json`
-pointing at your judge.
+Publishing the site shares the Quran text files; see "Quran text" in the main README.
 
-On a phone, open the site in Chrome (Android) or Safari (iPhone) and choose "Add to Home screen".
+## Optional: a judge server instead
 
-## Privacy
-
-With the online judge, each stretch of recitation (a few seconds of audio) is sent to your judge server to be checked.
-Tell your users this. The Windows app with the built-in judge keeps everything on the computer.
+`deploy/Dockerfile` packages the judge as a server (`EKRAA_PUBLIC=1`, `EKRAA_ORIGINS=<the site>`), for phones that
+cannot run it themselves. Set its address in the app's Settings ("Judge server") or as `"judge"` in `config.json`.

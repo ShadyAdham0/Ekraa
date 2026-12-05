@@ -2,7 +2,7 @@
 Run:  python serve.py   ->  http://localhost:8000"""
 import http.server, socketserver, sys, os, time
 LOG_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'sessions')
-PUBLIC = {".", "index.html", "logo.svg", "logo.png", "manifest.webmanifest", "config.json", "css", "js", "data", "fonts", "models", "vendor"}
+PUBLIC = {".", "index.html", "logo.svg", "logo.png", "manifest.webmanifest", "config.json", "sw.js", "css", "js", "data", "fonts", "models", "vendor"}
 
 class H(http.server.SimpleHTTPRequestHandler):
     extensions_map = {**http.server.SimpleHTTPRequestHandler.extensions_map,
