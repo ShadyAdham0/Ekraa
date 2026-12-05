@@ -1,10 +1,8 @@
-models/judge/*.fp32*
-helper/.venv
-build
-dist
-dist_new
-sessions
-*.wav
-*.log
-.git
-node_modules
+# only what the judge image needs goes to the builder
+*
+!deploy/Dockerfile
+!helper/server.py
+!helper/judge.py
+!helper/lite.py
+!models/judge/judge.int8.onnx
+!models/judge/phonemes.json
