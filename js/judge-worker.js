@@ -192,10 +192,13 @@ function judge(raw, probs, s, a, w) {
 
 /* ---------- loading: download once, keep it on the device (origin private file system: made for large files) ---------- */
 const FILE = 'judge.web.onnx', OLD = ['judge.int8.onnx'];
+const BUNDLED = self.location.hostname === 'appassets.androidplatform.net'; // the Android app carries the model inside it
 async function stored() {
+  if (BUNDLED) return { bundled: true };
   try { const f = await (await (await navigator.storage.getDirectory()).getFileHandle(FILE)).getFile(); return f.size > 100e6 ? f : null; } catch { return null; }
 }
 async function modelBytes(report) {
+  if (BUNDLED) return new Uint8Array(await (await fetch(MODEL)).arrayBuffer());
   let f = await stored();
   if (!f) {
     const net = await fetch(MODEL);
@@ -233,7 +236,7 @@ self.onmessage = e => {
   const reply = (msg, extra) => self.postMessage({ id, ...msg }, extra || []);
   chain = chain.then(async () => {
     try {
-      if (type === 'status') reply({ ok: true, ready: !!session, stored: !!(await stored()) });
+      if (type === 'status') reply({ ok: true, ready: !!session, stored: !!(await stored()), bundled: BUNDLED });
       else if (type === 'load') { await load(p => reply({ progress: p })); reply({ ok: true, ready: true }); }
       else if (type === 'forget') { session = null; const d = await navigator.storage.getDirectory(); for (const n of [FILE, FILE + '.part', ...OLD]) await d.removeEntry(n).catch(() => {}); reply({ ok: true }); }
       else if (type === 'judge') {

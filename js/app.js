@@ -693,7 +693,7 @@ function settingsBody(compact) {
 }
 function bindSettings(root) {
   const djInfo = $('#djInfo', root), djGet = $('#djGet', root), djDel = $('#djDel', root);
-  const djShow = async () => { if (!djGet || !navigator.storage?.getDirectory) { if (djInfo) djInfo.textContent = 'This browser cannot keep the judge on the device.'; return; } const d = await dev('status'); djGet.hidden = d.stored; djDel.hidden = !d.stored; if (d.stored) djInfo.textContent = 'Downloaded. Used when no judge runs on this computer or at a server address.'; };
+  const djShow = async () => { if (!djGet || !navigator.storage?.getDirectory) { if (djInfo) djInfo.textContent = 'This browser cannot keep the judge on the device.'; return; } const d = await dev('status'); djGet.hidden = d.stored; djDel.hidden = !d.stored || d.bundled; if (d.bundled) djInfo.textContent = 'Included in this app: every word is checked on the phone, without internet.'; else if (d.stored) djInfo.textContent = 'Downloaded. Used when no judge runs on this computer or at a server address.'; };
   if (djGet) {
     djShow();
     djGet.onclick = async () => {
@@ -910,7 +910,7 @@ function paintTajweed(results) {
 
 /* ============ boot ============ */
 (async () => {
-  if ('serviceWorker' in navigator && !navigator.webdriver) navigator.serviceWorker.register('sw.js').catch(() => {}); // works offline after the first visit
+  if ('serviceWorker' in navigator && !navigator.webdriver && location.hostname !== 'appassets.androidplatform.net') navigator.serviceWorker.register('sw.js').catch(() => {}); // works offline after the first visit
   judgeTarget(await fetch('config.json', { cache: 'no-store' }).then(r => (r.ok ? r.json() : {})).catch(() => ({})));
   try { await Q.load(); } catch (e) { view.innerHTML = '<div class="loading">Could not load Quran data. Run <code>python tools/build_data.py</code> once, then start the app with <code>python serve.py</code>.</div>'; console.error(e); return; }
   window.__app = { Q, rec, get R() { return R; }, D };

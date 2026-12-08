@@ -1,0 +1,41 @@
+plugins { id 'com.android.application' }
+
+// The web app (one folder up) is packed into the APK as assets, models included, so the phone needs no server.
+def web = rootProject.projectDir.parentFile
+def webAssets = layout.buildDirectory.dir('webassets')
+tasks.register('copyWebApp', Copy) {
+    from(web) {
+        include 'index.html', 'logo.svg', 'logo.png', 'manifest.webmanifest'
+        include 'css/**', 'js/**', 'fonts/**', 'vendor/**'
+        include 'data/quran.json', 'data/phonemes.json'
+        include 'models/quran-asr-small.int8.onnx', 'models/tokens.txt', 'models/LICENSE-quran-asr-small.txt'
+        include 'models/judge/judge.web.onnx', 'models/judge/phonemes.json'
+    }
+    into webAssets
+    doFirst {
+        ['data/quran.json', 'data/phonemes.json', 'models/judge/judge.web.onnx'].each {
+            if (!new File(web, it).exists()) throw new GradleException("Missing $it: see deploy/README.md (tools/build_data.py, tools/build_phonemes.py, tools/fix_judge_for_web.py)")
+        }
+    }
+}
+preBuild.dependsOn 'copyWebApp'
+
+android {
+    namespace 'com.ekraa.app'
+    compileSdk 36
+    defaultConfig {
+        applicationId 'com.ekraa.app'
+        minSdk 26
+        targetSdk 36
+        versionCode 1
+        versionName '1.0'
+    }
+    sourceSets { main { assets.srcDirs += webAssets } }
+    androidResources { noCompress += ['onnx', 'wasm', 'woff2'] } // read straight from the APK, not unpacked first
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+}
+
+dependencies { implementation 'androidx.webkit:webkit:1.14.0' }

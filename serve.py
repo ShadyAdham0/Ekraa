@@ -1,6 +1,7 @@
 """Local server for Ekraa. Sends COOP/COEP headers so the AI model can use multiple threads.
 Run:  python serve.py   ->  http://localhost:8000"""
 import http.server, socketserver, sys, os, time
+EXTRA_HOSTS = set()  # the computer's own network address in --phone mode
 LOG_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'sessions')
 PUBLIC = {".", "index.html", "logo.svg", "logo.png", "manifest.webmanifest", "config.json", "sw.js", "css", "js", "data", "fonts", "models", "vendor"}
 
@@ -15,7 +16,7 @@ class H(http.server.SimpleHTTPRequestHandler):
         if not super().parse_request():
             return False
         port = self.server.server_address[1]
-        if self.headers.get("Host", "") not in (f"localhost:{port}", f"127.0.0.1:{port}"):
+        if self.headers.get("Host", "") not in (f"localhost:{port}", f"127.0.0.1:{port}", *EXTRA_HOSTS):
             self.send_error(403)
             return False
         return True
@@ -69,7 +70,61 @@ if '--tajweed' in sys.argv:  # also start the local AI tajweed helper (needs hel
     if os.path.exists(py):
         subprocess.Popen([py, os.path.join(os.path.dirname(__file__), 'helper', 'server.py')]); print('Starting AI tajweed helper on http://127.0.0.1:8765 (model loads in ~30 s)')
     else: print('helper/.venv not found - tajweed helper not started')
+
+
+def lan_ip():
+    import socket
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as u:
+        u.connect(("192.0.2.1", 9))  # no packet is sent; this only picks the network card used for the local network
+        return u.getsockname()[0]
+
+
+def dev_cert(ip):
+    """A self-signed certificate for testing on a phone over Wi-Fi (the microphone needs HTTPS). Kept next to the
+    recordings, never in the project; the phone shows a warning once because no authority signed it."""
+    import datetime, ipaddress
+    from cryptography import x509
+    from cryptography.x509.oid import NameOID
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+    d = os.path.join(os.environ.get("LOCALAPPDATA", os.path.expanduser("~")), "Ekraa", "devcert")
+    os.makedirs(d, exist_ok=True)
+    crt, key = os.path.join(d, ip + ".crt"), os.path.join(d, ip + ".key")
+    if not os.path.exists(crt):
+        k = ec.generate_private_key(ec.SECP256R1())
+        name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "Ekraa test " + ip)])
+        now = datetime.datetime.now(datetime.timezone.utc)
+        c = (x509.CertificateBuilder().subject_name(name).issuer_name(name).public_key(k.public_key())
+             .serial_number(x509.random_serial_number()).not_valid_before(now - datetime.timedelta(days=1))
+             .not_valid_after(now + datetime.timedelta(days=90))
+             .add_extension(x509.SubjectAlternativeName([x509.IPAddress(ipaddress.ip_address(ip)), x509.DNSName("localhost")]), critical=False)
+             .sign(k, hashes.SHA256()))
+        open(key, "wb").write(k.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
+        open(crt, "wb").write(c.public_bytes(serialization.Encoding.PEM))
+    return crt, key
+
+
 socketserver.ThreadingTCPServer.allow_reuse_address = True
-with socketserver.ThreadingTCPServer(("127.0.0.1", port), H) as s:
-    print(f"Ekraa running at http://localhost:{port}  (Ctrl+C to stop)")
-    s.serve_forever()
+if '--phone' in sys.argv:  # test on a phone on the same Wi-Fi:  python serve.py --phone   (HTTPS, port 8443)
+    import ssl
+    ip = lan_ip(); port = int(args[0]) if args else 8443
+    EXTRA_HOSTS.add(f"{ip}:{port}")
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER); ctx.load_cert_chain(*dev_cert(ip))
+    class TLS(H):  # the TLS handshake happens in each connection's own thread, with a time limit:
+        def setup(self):  # a browser's idle "preconnect" must not block everyone else
+            self.request.settimeout(15)
+            self.request = ctx.wrap_socket(self.request, server_side=True)
+            super().setup()
+
+    class Server(socketserver.ThreadingTCPServer):
+        daemon_threads = True
+        def handle_error(self, request, client_address):  # aborted handshakes (the certificate warning) are normal here
+            pass
+
+    with Server((ip, port), TLS) as s:
+        print(f"On your phone (same Wi-Fi) open:  https://{ip}:{port}   (Ctrl+C to stop)")
+        s.serve_forever()
+else:
+    with socketserver.ThreadingTCPServer(("127.0.0.1", port), H) as s:
+        print(f"Ekraa running at http://localhost:{port}  (Ctrl+C to stop)")
+        s.serve_forever()
