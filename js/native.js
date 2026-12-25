@@ -2,7 +2,10 @@
 // browser, run by Android's ONNX Runtime. The page sends the features js/asr.js makes and gets the model's answers back.
 //   await native.ready()             the model is loaded (rejects if it could not be)
 //   native.use(light)               the half-size model for slow phones, or the full one again
-//   await native.run(feats, frames)  {lp, T, V, ph, P, ms}: letters T x V and sounds T x P as log-probabilities, or null when a newer request took its place
+//   native.awake(on)                the screen stays on (during a recitation), or may go dark again
+//   await native.run(feats, frames, state, from, to)
+//                                    {lp, T, V, ph, P, state, ms}: letters T x V and sounds T x P as log-probabilities, or null when a newer request took its
+//                                    place. state: the run whose rows from..to stand right before these features (the engine only has the last run's)
 const port = globalThis.EkraaNative; // the message format is described in Bridge.java
 
 export const native = port ? connect() : null; // null in a browser
@@ -23,17 +26,19 @@ function connect() {
     wait.delete(id);
     if (status === 2) w.no(new Error(new TextDecoder().decode(new Uint8Array(data, 24)) || 'the model failed'));
     else if (status === 1) w.ok(null);
-    else { const x = new Float32Array(data, 24); w.ok({ lp: x.subarray(0, T * V), ph: P ? x.subarray(T * V, T * (V + P)) : undefined, T, V, P, ms: new Float32Array(data, 20, 1)[0] }); }
+    else { const x = new Float32Array(data, 24); w.ok({ lp: x.subarray(0, T * V), ph: P ? x.subarray(T * V, T * (V + P)) : undefined, T, V, P, state: id, ms: new Float32Array(data, 20, 1)[0] }); }
   };
   const ready = () => (hello ||= new Promise((ok, no) => { up = ok; down = no; port.postMessage('hello'); }));
   return {
     ready,
     /** the half-size model (light) or the full one, from the next run on */
     use(light) { port.postMessage(light ? 'light' : 'full'); },
-    async run(feats, frames) {
+    /** keep the screen on (a web view cannot do that by itself) */
+    awake(on) { port.postMessage(on ? 'awake' : 'rest'); },
+    async run(feats, frames, state = 0, from = 0, to = 0) {
       await ready();
-      const id = ++seq, msg = new ArrayBuffer(8 + feats.byteLength);
-      new Int32Array(msg, 0, 2).set([id, frames]); new Float32Array(msg, 8).set(feats);
+      const id = ++seq, msg = new ArrayBuffer(20 + feats.byteLength);
+      new Int32Array(msg, 0, 5).set([id, frames, state, from, to]); new Float32Array(msg, 20).set(feats);
       return new Promise((ok, no) => { wait.set(id, { ok, no }); port.postMessage(binary ? msg : toB64(new Uint8Array(msg))); });
     },
   };

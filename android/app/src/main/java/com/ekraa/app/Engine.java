@@ -21,6 +21,7 @@ import java.util.concurrent.CompletableFuture;
 import ai.onnxruntime.OnnxTensor;
 import ai.onnxruntime.OrtEnvironment;
 import ai.onnxruntime.OrtSession;
+import ai.onnxruntime.TensorInfo;
 
 /** The speech model run by Android's native ONNX Runtime, far faster on a phone than WebAssembly in the web view. Every run
  *  gives both outputs: the letters for the live follower (log_probs) and every sound for the spelling judge (phonemes).
@@ -44,12 +45,15 @@ final class Engine {
     /** Called once per request, on any thread. Neither an answer nor an error: skipped, a newer request took its place. */
     interface Reply { void done(Out out, String error); }
 
-    private static final class Job {
+    /** A request: frames x 80 features, made by js/asr.js. The sound comes after rows from..to of what the run `of` kept in mind; from = to: after nothing. */
+    static final class Job {
+        final int id, frames, of, from, to;
         final FloatBuffer feats;
-        final int frames;
         final Reply reply;
 
-        Job(FloatBuffer feats, int frames, Reply reply) { this.feats = feats; this.frames = frames; this.reply = reply; }
+        Job(int id, FloatBuffer feats, int frames, int of, int from, int to, Reply reply) {
+            this.id = id; this.feats = feats; this.frames = frames; this.of = of; this.from = from; this.to = to; this.reply = reply;
+        }
     }
 
     final CompletableFuture<Model> loaded = new CompletableFuture<>();
@@ -72,13 +76,12 @@ final class Engine {
         kept.edit().putBoolean("light", light).apply();
     }
 
-    /** feats: frames x 80 features, made by js/asr.js */
-    void submit(FloatBuffer feats, int frames, Reply reply) {
+    void submit(Job job) {
         Job old;
         synchronized (this) {
             if (closed) return; // the page is going away as well
             old = waiting;
-            waiting = new Job(feats, frames, reply);
+            waiting = job;
             notify();
         }
         if (old != null) old.reply.done(null, null);
@@ -114,7 +117,7 @@ final class Engine {
                 try {
                     if (model == null) throw new IllegalStateException("the model did not load");
                     if (model.light != light) model = swap(app, model);
-                    out = model.run(job.feats, job.frames);
+                    out = model.run(job);
                 } catch (Throwable e) {
                     Log.e(TAG, "run failed", e);
                     error = message(e);
@@ -159,13 +162,15 @@ final class Engine {
         return fast > 0 ? Math.max(2, Math.min(4, fast)) : Math.max(1, Math.min(4, n / 2));
     }
 
-    /** The loaded model; belongs to the thread that made it. */
+    /** The loaded model; belongs to the thread that made it. Of its last run it keeps what the layers worked out about every row (`new_state`),
+     *  so that the next run only has to be given the newest sound. */
     static final class Model implements AutoCloseable {
         private final OrtEnvironment env = OrtEnvironment.getEnvironment();
         private final OrtSession session;
         final boolean light;
-        final float pace; // ms for 4 s of sound on this phone, measured when it was loaded: the page knows from the start what to expect
-        private int runs;
+        private final OnnxTensor nothing; // one row that is never used, for a run that comes after nothing
+        private OrtSession.Result last;
+        private int lastId, lastRows, runs;
 
         Model(Context ctx, boolean light, int threads) throws Exception {
             this.light = light;
@@ -180,32 +185,50 @@ final class Engine {
                 o.addConfigEntry("session.force_spinning_stop", "1"); // between runs the threads sleep: the cores are for the page and the microphone
                 session = env.createSession(in.getChannel().map(FileChannel.MapMode.READ_ONLY, fd.getStartOffset(), fd.getLength()), o);
             }
-            run(FloatBuffer.allocate(400 * BINS), 400); // 4 s: the first run is slow (memory)
+            int size = (int) ((TensorInfo) session.getInputInfo().get("state").getInfo()).getShape()[2]; // numbers the model keeps in mind of each row
+            nothing = OnnxTensor.createTensor(env, FloatBuffer.allocate(size), new long[]{1, 1, size});
+            float all = run(quiet(-4, 600, 0, 0)).ms; // 6 s: the first run is slow (memory)
             long took = (System.nanoTime() - t0) / 1_000_000;
-            pace = Math.min(run(FloatBuffer.allocate(400 * BINS), 400).ms, run(FloatBuffer.allocate(400 * BINS), 400).ms);
-            Log.i(TAG, (light ? "light" : "full") + " model loaded in " + took + " ms, " + threads + " threads; " + Math.round(pace) + " ms for 4 s of sound");
+            run(quiet(-3, 160, 8, 118)); // from then on as during a recitation: 1.6 s of sound after 4.4 s that are known
+            Log.i(TAG, (light ? "light" : "full") + " model loaded in " + took + " ms, " + threads + " threads; " + Math.round(all) + " ms for the first 6 s of sound, then "
+                    + Math.round(Math.min(run(quiet(-2, 160, 8, 118)).ms, run(quiet(-1, 160, 8, 118)).ms)) + " ms for the newest 1.6 s");
         }
 
-        Out run(FloatBuffer feats, int frames) throws Exception {
+        /** silence, to warm up; the page's runs have ids from 1 on */
+        private static Job quiet(int id, int frames, int from, int to) { return new Job(id, FloatBuffer.allocate(frames * BINS), frames, id - 1, from, to, null); }
+
+        private static OnnxTensor number(OrtEnvironment env, long v) throws Exception { return OnnxTensor.createTensor(env, LongBuffer.wrap(new long[]{v}), new long[]{1}); }
+
+        Out run(Job job) throws Exception {
             long t0 = System.nanoTime();
+            boolean after = job.to > job.from;
+            if (after && (last == null || job.of != lastId || job.to > lastRows)) throw new IllegalStateException("these rows were not kept");
             Map<String, OnnxTensor> in = new HashMap<>();
-            try (OnnxTensor x = OnnxTensor.createTensor(env, feats, new long[]{1, frames, BINS});
-                 OnnxTensor lens = OnnxTensor.createTensor(env, LongBuffer.wrap(new long[]{frames}), new long[]{1})) {
+            try (OnnxTensor x = OnnxTensor.createTensor(env, job.feats, new long[]{1, job.frames, BINS}); OnnxTensor from = number(env, job.from); OnnxTensor to = number(env, job.to)) {
                 in.put("x", x);
-                in.put("x_lens", lens);
-                try (OrtSession.Result r = session.run(in)) {
-                    OnnxTensor a = (OnnxTensor) r.get("log_probs").get(), b = (OnnxTensor) r.get("phonemes").get();
-                    long[] s = a.getInfo().getShape();
-                    Out out = new Out((int) s[1], (int) s[2], (int) b.getInfo().getShape()[2], (System.nanoTime() - t0) / 1e6f, a.getFloatBuffer(), b.getFloatBuffer()); // copies: they outlive r
-                    if (++runs % 25 == 2) Log.i(TAG, Math.round(out.ms) + " ms for " + frames / 100f + " s of sound");
-                    return out;
-                }
+                in.put("state", after ? tensor(last, "new_state") : nothing);
+                in.put("from", from);
+                in.put("to", to);
+                OrtSession.Result r = session.run(in);
+                if (last != null) last.close();
+                last = r;
+                lastId = job.id;
+                lastRows = (int) tensor(r, "new_state").getInfo().getShape()[1];
+                OnnxTensor a = tensor(r, "log_probs"), b = tensor(r, "phonemes");
+                long[] s = a.getInfo().getShape();
+                Out out = new Out((int) s[1], (int) s[2], (int) b.getInfo().getShape()[2], (System.nanoTime() - t0) / 1e6f, a.getFloatBuffer(), b.getFloatBuffer()); // copies: they outlive r
+                if (++runs % 25 == 0) Log.i(TAG, Math.round(out.ms) + " ms for " + job.frames / 100f + " s of sound after " + (job.to - job.from) * 0.04f + " s");
+                return out;
             }
         }
+
+        private static OnnxTensor tensor(OrtSession.Result r, String name) { return (OnnxTensor) r.get(name).get(); }
 
         @Override
         public void close() {
             try {
+                if (last != null) last.close();
+                nothing.close();
                 session.close();
             } catch (Exception e) {
                 Log.e(TAG, "close", e);

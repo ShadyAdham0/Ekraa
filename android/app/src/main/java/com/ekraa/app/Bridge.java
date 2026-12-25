@@ -18,14 +18,15 @@ import java.util.Collections;
 
 /** The page's line to the engine: window.EkraaNative, used by js/native.js. Bound to the app's own origin, unlike
  *  addJavascriptInterface, which every frame can call. Messages are binary, little-endian:
- *    page to app:  int32 id, int32 frames, float32 features (frames x 80)
+ *    page to app:  int32 id, int32 frames, int32 of, int32 from, int32 to, float32 features (frames x 80); the sound comes after
+ *                  rows from..to of what the run with the id `of` kept in mind (from = to: after nothing)
  *    app to page:  int32 id, int32 status (0 ok, 1 skipped, 2 error), int32 rows, int32 letters, int32 sounds, float32 ms,
  *                  float32 rows x letters, float32 rows x sounds (or the error's text)
  *  The page first sends the text "hello" and gets JSON back once the model is loaded. The text "light" asks for the
- *  half-size model from the next run on, "full" for the full one (no answer). A web view that cannot pass
- *  binary messages sends and gets the same bytes as base64 text. */
+ *  half-size model from the next run on, "full" for the full one; "awake" keeps the screen on, "rest" lets it go dark
+ *  again (no answer). A web view that cannot pass binary messages sends and gets the same bytes as base64 text. */
 final class Bridge implements WebViewCompat.WebMessageListener {
-    private static final int IN = 8, OUT = 24, MOST = IN + Engine.MOST_FRAMES * Engine.BINS * Float.BYTES;
+    private static final int IN = 20, OUT = 24, MOST = IN + Engine.MOST_FRAMES * Engine.BINS * Float.BYTES;
     private final WebView web;
     private final Engine engine;
     private final boolean binary = WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_ARRAY_BUFFER);
@@ -45,13 +46,14 @@ final class Bridge implements WebViewCompat.WebMessageListener {
         if (msg.getType() == WebMessageCompat.TYPE_ARRAY_BUFFER) raw = msg.getArrayBuffer();
         else if ("hello".equals(msg.getData())) { hello(page); return; }
         else if ("light".equals(msg.getData()) || "full".equals(msg.getData())) { engine.use("light".equals(msg.getData())); return; }
+        else if ("awake".equals(msg.getData()) || "rest".equals(msg.getData())) { web.setKeepScreenOn("awake".equals(msg.getData())); return; }
         else raw = fromBase64(msg.getData());
         if (raw == null || raw.length < IN) return; // not from js/native.js, and nobody to answer
         ByteBuffer in = ByteBuffer.wrap(raw).order(ByteOrder.LITTLE_ENDIAN);
-        int id = in.getInt(), frames = in.getInt();
-        // the number of frames has to agree with the message's real size
-        if (frames < 8 || frames > Engine.MOST_FRAMES || raw.length != IN + frames * Engine.BINS * Float.BYTES) answer(page, id, null, "bad request");
-        else engine.submit(in.asFloatBuffer(), frames, (out, error) -> answer(page, id, out, error));
+        int id = in.getInt(), frames = in.getInt(), of = in.getInt(), from = in.getInt(), to = in.getInt();
+        // the number of frames has to agree with the message's real size; whether there are rows from..to only the engine knows
+        if (frames < 8 || frames > Engine.MOST_FRAMES || raw.length != IN + frames * Engine.BINS * Float.BYTES || from < 0 || to < from) answer(page, id, null, "bad request");
+        else engine.submit(new Engine.Job(id, in.asFloatBuffer(), frames, of, from, to, (out, error) -> answer(page, id, out, error)));
     }
 
     private void hello(JavaScriptReplyProxy page) {

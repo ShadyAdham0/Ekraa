@@ -2,6 +2,7 @@ import { Recognizer, Mic, scoreWords } from './asr.js';
 import { Quran, RULES, RECITERS, ayahAudioUrl, wordAudioUrl, normWord, skel, wordCost } from './data.js';
 import { Tracker, ST } from './tracker.js';
 import { Judge, loadRef } from './judge.js';
+import { native } from './native.js';
 import { sfx } from './sfx.js';
 
 /* ============ helpers ============ */
@@ -48,6 +49,7 @@ try { D = JSON.parse(localStorage.getItem('tarteel.v2')); } catch {}
 D = { ...DEF, ...(D || {}), settings: { ...DEF.settings, ...((D || {}).settings || {}) } };
 const save = () => { try { localStorage.setItem('tarteel.v2', JSON.stringify(D)); } catch {} };
 const S = D.settings; sfx.enabled = S.sfx !== false;
+if (S.engine !== 2) { S.engine = 2; delete S.light; } // checks take a third of the time they took: a device that needed the light model may do without it now
 /** Sessions are recorded only where the page comes from the user's own PC (Ekraa.exe or serve.py, also in its --phone mode at home): on a web site the recording would go to its server */
 const OWN_PC = /^(localhost|127\.0\.0\.1|10\.[\d.]+|192\.168\.[\d.]+|172\.(1[6-9]|2\d|3[01])\.[\d.]+)$/.test(location.hostname);
 
@@ -380,7 +382,7 @@ async function loadModel(onProgress) {
   });
   await Promise.all([model, loadRef()]); modelReady = true;
 }
-const SLOW = 800; // ms for one check of the last 4 seconds: a device that needs longer goes over to the light model by itself
+const SLOW = 400; // ms for one check: a device that needs longer goes over to the light model by itself
 const makeMic = () => {
   if (window.__tarteelTestAudio) { // test hook: stream a prerecorded Float32Array as if it came from the microphone
     return { async start(onChunk, onLevel) { const a = window.__tarteelTestAudio; let p = 0; this.t = setInterval(() => { const c = a.subarray(p, p + 1600); p += 1600; if (c.length) { onChunk(c); let s = 0; for (const v of c) s += v * v; onLevel?.(Math.sqrt(s / c.length), c.length / 16000); } else { onChunk(new Float32Array(1600)); onLevel?.(0); } }, 100); }, stop() { clearInterval(this.t); } };
@@ -401,24 +403,27 @@ async function startSession(ai) {
   resetWords(startIdx); rec.reset();
   if (S.sfx) { sfx.prime(); sfx.start(); await sleep(280); } // chime first, so it is not picked up as recitation
   try {
-    await sess.mic.start(c => { rec.feed(c); sess.chunks.push(c); sess.samples += c.length; }, (l, dt) => { sess.judge?.level(l, dt || 0, sess.samples); sess.level = l; sess.peak = Math.max((sess.peak || 0) * 0.9997, l); if (l > Math.max(0.008, 0.15 * sess.peak)) sess.voiced += dt; if (l > 0.01) { sess.lastVoice = performance.now(); sess.settled = false; } $('#mw')?.style.setProperty('--lvl', Math.min(1, l * 9).toFixed(2)); });
+    await sess.mic.start(c => { rec.feed(c); sess.chunks.push(c); sess.samples += c.length; }, (l, dt) => { sess.judge?.level(l, dt || 0, sess.samples); sess.level = l; sess.peak = Math.max((sess.peak || 0) * 0.9997, l); if (l > Math.max(0.008, 0.15 * sess.peak)) sess.voiced += dt; if (l > 0.01) { sess.lastVoice = performance.now(); sess.settled = false; } $('#mw')?.style.setProperty('--lvl', Math.min(1, l * 9).toFixed(2)); if (rec.phone) pass(sess); });
   } catch (e) {
+    if (!sess.active) { sess.mic.stop(); return; }
     sess.active = false; R.sess = null; drawMic();
     toast(e.name === 'NotAllowedError' ? 'Microphone blocked — allow access in the address bar' : 'No microphone found');
     setHeard('Microphone unavailable', true); return;
   }
+  if (!sess.active) { sess.mic.stop(); return; } // stopped, or the page was left, while the microphone was opening: it must not stay open
   drawMic(); setHeard(R.mode === 'memorize' ? 'Listening… recite from memory' : 'Listening… start reciting', true);
   paintNow();
   sess.timer = setInterval(() => pass(sess), 90);
 }
 async function pass(sess) {
   if (!sess.active || sess.busy) return;
-  const now = performance.now(), fresh = rec.total - sess.lastTotal;
+  const now = performance.now(), fresh = rec.total - sess.lastTotal, awake = now - Math.max(sess.t0, sess.lastVoice) < 120000;
+  if (awake !== !!sess.awake) keepAwake(sess.awake = awake); // two minutes of silence: a forgotten microphone
   if (sess.finishing) { // the follower may reach the end before the reciter does: end early only if the judge has heard the last word, otherwise wait for a long silence
     const heardEnd = !!R.els[R.E.length - 1]?.dataset.j;
     if (now - sess.lastVoice > (heardEnd ? 1500 : 6000)) { stopSession(false); return; }
   }
-  if (fresh < 3200) return;
+  if (fresh < (sess.need || 3072)) return;
   if (sess.settled && now - sess.lastVoice > 2500) return; // silence: nothing new to decode
   sess.busy = true; sess.lastTotal = rec.total;
   const quiet = now - sess.lastVoice > 700;
@@ -427,8 +432,9 @@ async function pass(sess) {
     const out = await rec.recognize(win);
     const ms = performance.now() - t0;
     if (!sess.active || !out) return;
-    if (out.ph) sess.judge?.sounds.add(out.g, out.T, out.ph); else if (out.T) sess.judge = null; // (T is 0 when there was too little to listen to)
+    if (out.ph) sess.judge?.sounds.add(out.part.g, out.part.T, out.ph, out.part.before); else if (out.T) sess.judge = null; // (T is 0 when there was too little to listen to)
     if (ms > 480 && sess.win > 4) sess.win = 4; // slow device: shrink the window
+    sess.need = Math.min(5120, Math.max(3072, 32 * ms)); // new sound for the next check, in the microphone's pieces of 1024: 0.2 s, or up to 0.3 s so that half of a slow device's time stays free
     const times = sess.times ||= []; if (times.push(ms) > 9) times.shift();
     rec.pace = [...times].sort((a, b) => a - b)[times.length >> 1]; // the usual time of a check (the first ones may be slow), shown in Settings
     if (S.light === undefined && times.length === 9 && rec.pace > SLOW) { S.light = true; save(); loadModel().then(() => S.light && toast('This device is a little slow: using the light model now')).catch(() => {}); }
@@ -436,7 +442,7 @@ async function pass(sess) {
     const tr = sess.tr;
     (sess.log ||= []).push({ t: out.text, h: hc, o: !quiet, v: +voiced.toFixed(3) });
     const said = stripOpening(sess, out.text, hc); // a spoken opening (seeking refuge, bismillah) is welcome but not part of the text
-    const changed = tr.update(said, { headCut: hc, tailOpen: !quiet, voiced, score: ws => scoreWords(out, ws), span: out.span });
+    const changed = tr.update(said, { headCut: hc, tailOpen: !quiet, voiced, score: ws => scoreWords(out, ws), span: out.span, at: out.at });
     if (tr.rewound) { // the reciter went back and repeated: clear that stretch and follow them
       const rw = tr.rewound; tr.rewound = null;
       const ai0 = R.E[rw.from].ai; sess.restart[ai0] = Math.max(sess.ayahEnd[ai0] ?? 0, sess.samples - 6 * 16000);
@@ -463,7 +469,7 @@ async function pass(sess) {
     ayahProgress(sess);
     if (tr.last >= tr.N - 1 && tr.ptr >= tr.N - 2 && !sess.finishing) sess.finishing = performance.now(); // end of surah: stop once the reciter goes quiet (long final madd)
   } catch (e) { console.error(e); }
-  finally { sess.busy = false; }
+  finally { sess.busy = false; if (rec.phone) setTimeout(() => pass(sess)); } // the phone's engine is free: go on as soon as there is enough new sound (in a browser the model shares the page's time, so there the timer leaves it some)
 }
 function cutAtPause() { // the repeat usually starts after a short pause: keep only the audio after the last pause
   const b = rec.buf, n = Math.min(rec.len - (rec.floor || 0), 16000 * 8), F = 800; // 50 ms frames
@@ -570,15 +576,25 @@ function saveRecording(sess, sid) { // 16-bit mono WAV of what the microphone he
     fetch('/__audio?id=' + sid, { method: 'POST', body: b.buffer }).catch(() => {});
   } catch (e) { console.warn('could not save the recording', e); }
 }
+/** a phone's screen stays on while it listens: once dark, the app hears nothing more */
+let screenLock = null; // a promise: it may have to be given back before it is granted
+function keepAwake(on) {
+  if (native) return native.awake(on);
+  screenLock?.then(x => x.release()).catch(() => {});
+  screenLock = on ? navigator.wakeLock?.request('screen') : null;
+  screenLock?.catch(() => {}); // not allowed, on a low battery for example
+}
+document.addEventListener('visibilitychange', () => { if (!document.hidden && R?.sess?.active && R.sess.awake) keepAwake(true); }); // the browser drops it when the page is out of sight
+
 async function stopSession(silent) {
   const sess = R?.sess; if (!sess || !sess.active) return;
-  sess.active = false; clearInterval(sess.timer);
+  sess.active = false; clearInterval(sess.timer); keepAwake(false);
   try { sess.mic.stop(); } catch {}
   if (!silent) (sess.finishing ? sfx.done : sfx.stop).call(sfx);
   const view = R, judge = sess.judge;
   if (judge) { // the last words were said after the last pass
     while (sess.busy) await sleep(20);
-    try { const out = rec.total > sess.lastTotal && await rec.recognize(Math.max(sess.win, sess.samples / 16000 - judge.sounds.n * 0.04 + 2)); if (out?.ph) judge.sounds.add(out.g, out.T, out.ph); } catch (e) { console.warn('last pass', e); }
+    try { const out = rec.total > sess.lastTotal && await rec.recognize(Math.max(sess.win, sess.samples / 16000 - judge.sounds.n * 0.04 + 2)); if (out?.ph) judge.sounds.add(out.part.g, out.part.T, out.ph, out.part.before); } catch (e) { console.warn('last pass', e); }
   } else await sleep(0);
   if (R !== view || !$('#mic')) return;
   const tr = sess.tr; tr.closeOut();
@@ -651,10 +667,10 @@ function searchPage() {
   $('#orb').onclick = async () => {
     if (live) { stop(); $('#sst').textContent = 'Stopped'; return; }
     try { $('#sst').textContent = 'Loading AI model…'; await ensureModel(); } catch { $('#sst').textContent = 'Could not load AI model'; return; }
-    rec.reset(); const mic = makeMic(); live = { mic, busy: false, last: 0, t0: performance.now(), lastVoice: 0 };
-    try { await mic.start(c => rec.feed(c), l => { live && (live.lastVoice = l > 0.015 ? performance.now() : live.lastVoice); $('#orb').style.setProperty('--lvl', Math.min(1, l * 9).toFixed(2)); }); } catch { live = null; $('#sst').textContent = 'Microphone unavailable — allow access and retry'; return; }
+    rec.reset(); const mic = makeMic(), L = live = { mic, busy: false, last: 0, t0: performance.now(), lastVoice: 0 };
+    try { await mic.start(c => rec.feed(c), l => { live && (live.lastVoice = l > 0.015 ? performance.now() : live.lastVoice); $('#orb')?.style.setProperty('--lvl', Math.min(1, l * 9).toFixed(2)); }); } catch { if (L.stop) { mic.stop(); return; } live = null; $('#sst').textContent = 'Microphone unavailable — allow access and retry'; return; }
+    if (L.stop) { mic.stop(); return; } // stopped, or the page was left, while the microphone was opening
     $('#sst').textContent = 'Listening… recite now';
-    const L = live;
     L.timer = setInterval(async () => {
       if (L.busy || L.stop || rec.total - L.last < 4800) return; L.busy = true; L.last = rec.total;
       try {
@@ -786,7 +802,7 @@ function applyJudgement(sess, { words, skipped }) {
     const gone = v.left || (!v.ok && v.heard.length < 0.35 * v.expected.length); // not said, or another word in its place
     const mark = gone ? 'skip' : v.ok ? 'ok' : v.soft || v.unsure ? 'letter' : 'sperr', old = sess.ruled.get(k);
     if (old && (v.left || (!old.live && !old.left && RANK[mark] <= RANK[old.mark]))) continue; // a mistake already made stays, even if the word is read right later; a passage that was left out may still be read
-    if (sess.active && !gone) tr.reach(k); // the cursor follows over a word or two; a bigger gap is for the follower to judge (tr.leapt)
+    if (sess.active && !gone) tr.reach(k, v.row * 640); // the cursor follows over a word or two; a bigger gap is for the follower to judge (tr.leapt)
     if (old?.mark === mark) { old.live &&= !!v.live; old.left &&= !!v.left; continue; }
     const st = v.ok ? ST.OK : gone ? ST.SKIPPED : !v.unsure && v.n > 0.6 * v.expected.length ? ST.WRONG : ST.LETTER;
     sess.ruled.set(k, { mark, st, live: !!v.live, left: !!v.left });

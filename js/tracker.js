@@ -8,6 +8,7 @@ const P = globalThis.__P || {}; // tuning overrides (tests only)
 const SKIP = P.SKIP ?? 0.7, INS = P.INS ?? 1.1, SUBBAD = P.SUBBAD ?? 1.0, SUBAHEAD = P.SUBAHEAD ?? 1.5, GOOD = 0.34, BACK = 6, GLUE = P.GLUE ?? 0.1, AGAIN = P.AGAIN ?? 0.6, BACK_COST = P.BACK_COST ?? 0.08, FWD_COST = P.FWD_COST ?? 0.6, FINAL_PEN = 0;
 const QUIET_BONUS = P.QB ?? 3, PACE_FACTOR = P.PF ?? 1, PACE_SLACK = P.PS ?? 2, PACE_MAX = P.PM ?? 6; // progress is limited by how long the reciter has actually been speaking
 const STUCK = P.STUCK ?? 4, SETTLE = P.SETTLE ?? 999, OKW = P.OKW ?? 4, AC_MIN = P.ACM ?? -3, AC_BAD = P.ACB ?? -1.2, AC_OK = P.ACO ?? -1.5, AC_VOTES = P.ACV ?? 2, CONFIRM = P.CF ?? 2, OK_AFTER = P.OK_AFTER ?? 1, BAD_VOTES = P.BV ?? 3, SKIP_VOTES = 3, MIN_AGE = 5; // a word is only final after ~1 s of passes
+const SAME = 3200; // samples: the passes, and the judge, agree this closely on when a word began
 const MOVE_MIN = P.MMIN ?? 2.6, MOVE_BY = P.MBY ?? 1.8; // to leave the cursor's place, the last words must fit another one by about three words, and better than here by two
 
 export class Tracker {
@@ -26,13 +27,14 @@ export class Tracker {
     this.top = this.last; this.was = new Uint8Array(this.N); // the furthest word reached; words read right before the reciter went back
     this.known = this.moveTo = -1; this.redo = []; // known: up to here no pace limit; moveTo: a move one pass has seen; redo: words to repaint
     this.seen = []; // when each word was first seen (samples)
-    this.lately = []; // the last words heard, joined over the passes
+    this.lately = []; this.when = []; // the last words heard, joined over the passes, and when each of them began (samples)
+    this.saidAt = []; this.lastAt = undefined; // when each word of the text was said (last), and the one at the cursor
     this.part = new Uint8Array(this.N); // seen cut off by the edge of a window, or ahead of a cursor that waited: said, so never left out
   }
 
-  /** opts: headCut (window starts mid-recitation), tailOpen (speaker is still talking at the window end) */
+  /** opts: headCut (window starts mid-recitation), tailOpen (speaker is still talking at the window end), at (when each word began, in samples; of the last words of the text) */
   update(text, opts = {}) {
-    let H = text.split(' ').filter(Boolean); const changed = this.redo.splice(0);
+    let H = text.split(' ').filter(Boolean), T = opts.at?.slice(-H.length) || []; const changed = this.redo.splice(0);
     this.rewound = this.leapt = null; this.top = Math.max(this.top, this.last);
     // What is counted per pass below was tuned on a device that manages three or four a second. A slow phone sees each word only two or
     // three times: n is how many of those passes this one stands for, w the weight of what it shows (never enough to decide alone).
@@ -49,7 +51,7 @@ export class Tracker {
     this.stable = tail === this.prevTail ? this.stable + n : 0; this.prevTail = tail;
     if (this.stable >= 2) opts = { ...opts, tailOpen: false };
     if (!H.length) return changed;
-    const at = this.place(H, opts, changed); if (at) H = H.slice(at); // moved: the words before that belong to the old place
+    const at = this.place(H, T, opts, changed); if (at) { H = H.slice(at); T = T.slice(at); } // moved: the words before that belong to the old place
     if (this.ptr >= this.N) return changed;
     const E = this.E, m = H.length, ptr = this.ptr;
     const nxt = Math.max(ptr, this.last + 1); // where the reciter should be now
@@ -144,7 +146,7 @@ export class Tracker {
       this.badKind[e] = (x.d <= GOOD && Math.abs(a.length - b.length) <= 1 && Math.min(a.length, b.length) >= 3) ? ST.LETTER : ST.WRONG;
     }
     for (const x of diag) {
-      const e = x.e; if (x.d <= GOOD && e <= lastGood) this.seen[e] ||= end;
+      const e = x.e; if (x.d <= GOOD && e <= lastGood) { this.seen[e] ||= end; if (!(this.saidAt[e] > T[x.h])) this.saidAt[e] = T[x.h]; }
       if (this.fin[e]) continue;
       if (e > lastGood && x.d === 0) continue; // ahead of the speaker
       if (x.d === 0) { // exact match. It only counts as really heard (okConf) when the transcript goes on past it: the model completes text it never heard at its tail
@@ -164,6 +166,7 @@ export class Tracker {
       if (x.d < this.bestD[e]) { this.bestD[e] = x.d; this.badKind[e] = letterLike ? ST.LETTER : ST.WRONG; this.heard[e] = b; }
     }
     for (const e of skips) if (e >= ptr && e < rawGood && !this.fin[e]) add(this.was[e] && skips.length > 3 ? this.okSeen : this.skipObs, e); // read before going back, and passed over on the way to where they were: not left out
+    const cur = diag.findLast(x => x.d <= GOOD && x.e === Math.max(this.last, lastGood)); if (cur || lastGood > this.last) this.lastAt = T[cur?.h];
     this.last = Math.max(this.last, lastGood);
 
     for (let e = Math.max(this.start, ptr); e <= Math.min(this.N - 1, lastGood); e++) if (!this.fin[e]) add(this.age, e, Math.min(3, n));
@@ -225,22 +228,22 @@ export class Tracker {
   /** Where in the text are the last words said? Usually at the cursor. When another place fits them clearly better, the reciter went back,
    *  or left out a passage. Of equally good places the nearest wins; while one behind and one ahead fit alike (ayat that repeat), the
    *  cursor waits for the words that tell them apart. Returns how many words of this window were said before a move. */
-  place(now, opts, changed) {
-    const H = this.lately = this.join(now, opts.headCut), gone = H.length - now.length; // the first `gone` words of H are not in this window any more
+  place(now, times, opts, changed) {
+    const H = this.lately = this.join(now, times, opts.headCut), when = this.when, gone = H.length - now.length; // the first `gone` words of H are not in this window any more
     const open = opts.tailOpen ? 1 : 0, L = this.last, sk = this.sk, S = H.map(skel), n = this.n, prev = this.moveTo, all = Math.log(this.N + 1);
     this.moveTo = -1;
     const head = e => { while (e > 0 && this.E[e - 1].ai === this.E[e].ai) e--; return e; }; // the first word of the ayah
     const val = s => Math.max(0.2, 1 - Math.log(this.where.get(s)?.length ?? 1) / all); // a word that occurs once tells the place, one that occurs everywhere does not
     // how well H[h0..h] fits the text up to word e: about 1 per word, less when misheard; it stops where the text clearly differs
     const fit = (h, e, h0 = 0) => {
-      let s = 0; const r = { s: 0, e, from: e + 1, h: h + 1 }; // from, h: where the fitting words begin, in the text and in H
+      let s = 0, old = 0; const r = { s: 0, e, from: e + 1, h: h + 1, old }; // from, h: where the fitting words begin, in the text and in H; old > 0: most of them were already taken for these words of the text when they were said
       while (h >= h0 && e >= 0 && s > r.s - 2) {
-        const d = S[h] === sk[e] ? 0 : wordCost(H[h], this.E[e].n), off = d > GOOD;
+        const d = S[h] === sk[e] ? 0 : wordCost(H[h], this.E[e].n), off = d > GOOD; if (!off) old += when[h] < this.saidAt[e] + SAME ? 1 : -1;
         if (off && e > 0 && wordCost(S[h], sk[e - 1] + sk[e]) <= 0.2) { s += val(S[h]); e--; } // two words written as one
         else if (off && e > 0 && wordCost(H[h], this.E[e - 1].n) <= GOOD) { s -= 0.7; e--; continue; } // a word of the text is missing
         else if (off && h > h0 && wordCost(H[h - 1], this.E[e].n) <= GOOD) { s -= 0.7; h--; continue; } // a word too many was heard
         else s += val(sk[e]) * (1 - 2.2 * d);
-        if (s > r.s) { r.s = s; r.from = e; r.h = h; }
+        if (s > r.s) { r.s = s; r.from = e; r.h = h; r.old = old; }
         e--; h--;
       }
       return r;
@@ -251,6 +254,7 @@ export class Tracker {
     for (let k = 0; k < 3 + open && H.length - 1 - k > c; k++) for (const e of this.where.get(S[H.length - 1 - k]) || []) { // the newest words may be misheard, or not finished yet
       if (e > L - 2 && e < L + 5) continue;
       const h = H.length - 1 - k, f = fit(h, e, c + 1); if (e > L && (f.from < L + 5 || h - f.h < 2)) continue; // simply going on from the cursor; or fewer than three words, too few for a leap
+      if (e < L && f.old > 0 && when[h] < this.lastAt + SAME) continue; // the first reading of these words, before the one at the cursor
       const left = c >= 0 && f.h - c < 3; // they were at the cursor, then went on there
       if (e === L - 2 && !left) continue; // only the last few words again
       f.k = h; f.s += (left ? 0.8 : 0) + (head(f.from) === f.from ? 0.3 : 0) - 0.4 * Math.max(0, k - open) - 0.15 * Math.log2(1 + Math.abs(L - e) / 10);
@@ -273,20 +277,24 @@ export class Tracker {
     else if (rs - L > 40 || L < this.start) { this.jump(rs); this.leapt = { from: L + 1, to: rs }; } // somewhere else altogether, or they never began at the chosen ayah
     else { // left out what lies between, unless it was read before
       for (let e = L + 1; e < rs; e++) if (!this.fin[e] && !this.bad[e] && !this.okSeen[e] && !this.part[e]) this[this.was[e] ? 'okSeen' : 'skipObs'][e] = SKIP_VOTES;
-      this.last = rs - 1; this.leapt = { from: L + 1, to: rs };
+      this.last = rs - 1; this.lastAt = undefined; this.leapt = { from: L + 1, to: rs };
     }
     for (let e = rs; e < X.from; e++) this.part[e] = 1;
     if (X.h < gone) { // some of these words have left the window meanwhile: they were read, the window goes on after them
       const to = Math.max(X.from, Math.min(X.e, X.e - X.k + gone - 1) + 1); this.said += this.cl[to] - this.cl[rs]; this.last = to - 1;
       for (let e = X.from; e < to; e++) { this.okSeen[e] ||= 1; this.seen[e] = 1; }
     }
-    this.moveTo = -1; this.known = X.e; this.lately = H.slice(X.h);
+    this.moveTo = -1; this.known = X.e; this.lately = H.slice(X.h); this.when = when.slice(X.h);
     return Math.max(0, X.h - gone);
   }
   /** The words of this window added to those heard before it: on a slow phone one window shows only two or three whole words. */
-  join(H, cut) {
-    const P = this.lately, m = H.length, known = w => this.where.has(skel(w)); let d = P.length, best = 0; // H[k] is P[d + k]
-    for (let o = P.length - m - 1; o < P.length; o++) { // this window ends after the last one, so it covers the end of P
+  join(H, T, cut) {
+    const P = this.lately, W = this.when, m = H.length, known = w => this.where.has(skel(w)); let d = P.length, best = 0; // H[k] is P[d + k]
+    if (T.length && P.length) { // by the moment each word began
+      const old = T.findIndex(t => t >= W[0] - SAME), i = W.findIndex(t => t >= T[0] - SAME);
+      d = old > 0 ? -old : i < 0 ? P.length : i; // (words before the first one kept were said before a move)
+      if (d > 0 && cut && !(W[d] < T[0] + SAME)) { this.when = [...W.slice(0, d), ...T.slice(1)].slice(-12); return [...P.slice(0, d), ...H.slice(1)].slice(-12); } // no word began there: the rest of the one before it
+    } else for (let o = P.length - m - 1; o < P.length; o++) { // this window ends after the last one, so it covers the end of P
       let c = 0, k = Math.max(0, -o); const a = k;
       for (; k < m && o + k < P.length; k++) { // the same word, or one that was unfinished then, or is cut off now; a word much like it counts a little less
         const p = P[o + k], h = H[k], x = wordCost(p, h);
@@ -295,7 +303,8 @@ export class Tracker {
       if (c >= best && c && 2 * c >= k - a) { best = c; d = o; }
     }
     const k = d < 0 ? -d : cut && P[d] && (known(P[d]) || (!known(H[0]) && P[d].length >= H[0].length)) ? 1 : 0; // of a word seen twice keep the whole one
-    return [...P.slice(0, Math.max(0, d + k)), ...H.slice(k)].slice(-12);
+    const a = Math.max(0, d + k); this.when = [...this.when.slice(0, a), ...H.slice(k).map((_, i) => T[k + i])].slice(-12);
+    return [...P.slice(0, a), ...H.slice(k)].slice(-12);
   }
 
   /** The reciter reads again from word rs; H[h0..] are the words said there. The stretch up to the cursor is followed anew. */
@@ -324,14 +333,14 @@ export class Tracker {
     this.st[e] = ST.PENDING; this.heard[e] = ''; this.bestD[e] = 9;
     for (const a of [this.fin, this.okSeen, this.okConf, this.okAfter, this.acBad, this.acOk, this.fOk, this.fBad, this.bad, this.skipObs, this.age, this.badKind, this.part]) a[e] = 0;
   }
-  goTo(idx) { this.top = Math.max(this.top, this.last); this.seen.length = Math.min(this.seen.length, idx); this.ptr = idx; this.start = Math.min(this.start, idx); this.last = idx - 1; this.cand = this.moveTo = -1; this.stuck = 0; this.credit = PACE_SLACK * 2; }
+  goTo(idx) { this.top = Math.max(this.top, this.last); this.seen.length = Math.min(this.seen.length, idx); this.ptr = idx; this.start = Math.min(this.start, idx); this.last = idx - 1; this.lastAt = undefined; this.cand = this.moveTo = -1; this.stuck = 0; this.credit = PACE_SLACK * 2; }
 
-  /** The judge has heard word k: the cursor follows it over at most two words that were not heard. A bigger step is left to place(), which
+  /** The judge has heard word k (at: when, in samples): the cursor follows it over at most two words that were not heard. A bigger step is left to place(), which
    *  finds out whether something was left out. */
-  reach(k) {
+  reach(k, at) {
     if (k <= this.last || k > this.last + 3 || k >= this.N) return false;
     const l = this.cl[k + 1] - this.cl[Math.max(this.start, this.last + 1)]; this.said += l; this.credit = Math.max(0, this.credit - l);
-    this.last = k; return true;
+    this.last = k; this.lastAt = this.saidAt[k] = at; return true;
   }
 
   /** The reciter is somewhere else in the text, and just said the words from idx on. What was marked so far stays. */
@@ -339,7 +348,7 @@ export class Tracker {
     const L = this.last;
     if (idx <= L) { for (let e = idx; e <= L; e++) if (this.st[e] < ST.LETTER) this.clear(e, this.redo); }
     else { this.settle(L); for (let e = L + 1; e < idx; e++) if (this.was[e] && !this.fin[e]) { this.st[e] = ST.OK; this.fin[e] = 1; this.redo.push(e); } }
-    this.goTo(idx); this.known = idx + 5; this.lately = [];
+    this.goTo(idx); this.known = idx + 5; this.lately = []; this.when = [];
   }
   /** decide the words up to `to` with what is known */
   settle(to) {

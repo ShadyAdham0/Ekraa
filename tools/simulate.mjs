@@ -52,14 +52,14 @@ def('window', globalThis); def('self', globalThis);
 def('document', { querySelector: $, addEventListener: noop, removeEventListener: noop, createElement: () => new El(), documentElement: new El(), head: new El(),
   querySelectorAll: s => Array.from({ length: s === '.w[data-k]' ? count('data-k="') : s === '.ay' ? count('class="ay"') : 0 }, () => new El()) });
 def('location', { hash: '', search: '', hostname: 'localhost', protocol: 'http:', href: 'http://localhost/' });
-def('localStorage', { getItem: () => JSON.stringify({ settings: { sfx: false, saveAudio: false, light: cfg.light ? undefined : false } }), setItem: noop });
+def('localStorage', { getItem: () => JSON.stringify({ settings: { sfx: false, saveAudio: false, engine: 2, light: cfg.light ? undefined : false } }), setItem: noop });
 def('navigator', { hardwareConcurrency: 4, storage: { getDirectory: noop } });
 def('addEventListener', (k, f) => { listeners[k] = f; });
 def('performance', { now: () => now });
 def('setTimeout', (f, ms = 0) => at(now + ms, f)); def('clearTimeout', i => queue.delete(i));
 def('setInterval', (f, ms) => at(now + ms, f, ms)); def('clearInterval', i => queue.delete(i)); def('cancelAnimationFrame', noop);
 def('fetch', async u => { // only files of the app; the helper, the logs and everything online are "not there"
-  let f = String(u).replace(/^.*\/(data|models)\//, (_, d) => path.join(ROOT, d) + path.sep);
+  let f = String(u).replace(/\?.*$/, '').replace(/^.*\/(data|models)\//, (_, d) => path.join(ROOT, d) + path.sep);
   if (f.endsWith('.onnx')) f = model(f.includes('-light'));
   if (!path.isAbsolute(f) || !fs.existsSync(f)) return new Response('null', { status: 404 });
   let b = fs.readFileSync(f);
@@ -84,17 +84,21 @@ async function modules(dir) {
   ort.env.wasm.wasmBinary = fs.readFileSync(path.join(ROOT, 'vendor/ort-wasm-simd-threaded.wasm'));
   const asr = await import(url('asr.js')), tracker = await import(url('tracker.js')), P = asr.Recognizer.prototype;
   const run = P.run ? 'run' : 'infer', own = P[run], load = P.load, kept = {}; // (older copies of js/asr.js have no run)
-  const bundled = light => kept[light] ||= Object.assign(new (class extends asr.Recognizer {})(), { [run]: own, id: whose(light), async answer(x, frames) { // the models themselves, each loaded when it is first needed
+  const bundled = light => kept[light] ||= Object.assign(new (class extends asr.Recognizer {})(), { [run]: own, id: whose(light), async answer(x, ...rest) { // the models themselves, each loaded when it is first needed
     if (!this.ready && whose(light) !== this.id) throw new Error('the model file was replaced meanwhile, start again');
-    await (this.ready ||= load.call(this, undefined, light)); return this[run](x, frames);
+    await (this.ready ||= load.call(this, undefined, light)); return this[run](x, ...rest);
   } });
-  P.load = async function (_, light = false) { if (light && cfg.light) await until(now + 3000); this.light = light; this.pace = 0; }; // the light one is fetched while the reciter goes on
-  P[run] = async function (x, frames) { // one pass: the answer of the model, and the time it takes
+  // the model goes on from what it kept in mind of the pass before. When that pass's answer came from the disk, it is made up for first
+  const work = async (m, p) => { if (p.prev && !p.prev.state) await work(m, p.prev); const { state, ...out } = await m.answer(p.x, p.frames, p.prev?.state, p.from, p.to); p.state = state; p.prev = null; return out; };
+  P.load = async function (_, light = false) { if (light && cfg.light) await until(now + 3000); this.light = light; this.pace = 0; this.phone = !!cfg.free; this.forget?.(); }; // the light one is fetched while the reciter goes on
+  P[run] = async function (x, frames, prev = null, from = 0, to = 0) { // one pass: the answer of the model, and the time it takes
     const m = bundled(!!this.light), t0 = now, k = cfg.passes.push(t0), ms = [this.light ? cfg.light : cfg.passMs].flat(), took = k % 10 ? ms[0] : ms.at(-1);
     const wave = cfg.infer && frames ? this.buf.slice(Math.round((this.len - frames * 160) / 640) * 640, this.len) : x.slice(); // the sound these features are of
-    const out = await working(cfg.infer ? cached(wave, cfg.infer, 'custom') : cached(wave, y => m.answer(y, frames), `${frames ? 'features' : 'letters'} ${m.id}`));
+    const p = { x: wave, frames, prev, from, to }; p.name = prev ? createHash('sha1').update(`${prev.name} ${from} ${to}`).update(new Uint8Array(prev.x.buffer)).digest('hex') : ''; // (all the passes before it)
+    const out = await working(cfg.infer ? cached(wave, cfg.infer, 'custom') : cached(wave, () => work(m, p), `${frames ? 'features' : 'letters'} ${m.id} ${p.name}`));
+    if (cfg.infer) this.forget?.(); // (another model has no memory: it is given all of the window every time)
     if (cfg.free) await until(t0 + took); else now = Math.max(now, t0 + took);
-    return out;
+    return { ...out, state: p };
   };
   asr.Mic.prototype.start = async function (onChunk, onLevel) {
     const w = cfg.wave, t0 = cfg.t0 = now; let i = 0;

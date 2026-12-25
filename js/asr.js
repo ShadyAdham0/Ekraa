@@ -8,9 +8,11 @@ ort.env.wasm.numThreads = self.crossOriginIsolated ? Math.min(4, navigator.hardw
 
 const SR = 16000, SHIFT = 160, LEN = 400, NFFT = 512, NBINS = 80;
 export const ROW = 640; // samples per row of the model's output (40 ms)
-const FULL = { file: '../models/ekraa.int8.onnx', bytes: 36e6 }, LIGHT = { file: '../models/ekraa-light.int8.onnx', bytes: 18e6 };
+// ?2: an app that was open before still has the files of its time stored under the plain name. size: numbers the model keeps in mind of each row, the last dimension of its input `state`
+const FULL = { file: '../models/ekraa.int8.onnx?2', bytes: 36e6, size: 10880 }, LIGHT = { file: '../models/ekraa-light.int8.onnx?2', bytes: 18e6, size: 6272 };
+const SETTLE = 30; // rows (1.2 s): sound that the model has heard this much beyond is not worked out again
 const EPS = 1.1920929e-7;
-const VOCAB = ['', ...'ءابتثجحخدذرزسشصضطظعغفقكلمنهوي', ' '];
+const VOCAB = ['', ...'ءابتثجحخدذرزسشصضطظعغفقكلمنهوي', ' '], V = VOCAB.length;
 
 /* ---------- Kaldi fbank, identical to the training recipe ---------- */
 const mel = f => 1127 * Math.log(1 + f / 700);
@@ -94,9 +96,9 @@ export class Recognizer {
   }
   async open(light) {
     if (native) { // in the Android app the phone's own engine is many times faster than the web view
-      try { await native.ready(); native.use(light); this.phone = native; this.pace = 0; return; } catch (e) { console.warn('phone engine', e); }
+      try { await native.ready(); native.use(light); this.phone = native; this.pace = 0; this.forget(); return; } catch (e) { console.warn('phone engine', e); }
     }
-    const { file, bytes: about } = light ? LIGHT : FULL, res = await fetch(new URL(file, import.meta.url).href);
+    const { file, bytes: about, size: keeps } = light ? LIGHT : FULL, res = await fetch(new URL(file, import.meta.url).href);
     if (!res.ok) throw new Error('model file missing');
     const size = +res.headers.get('content-length') || about, reader = res.body.getReader(), parts = [];
     let got = 0;
@@ -104,11 +106,11 @@ export class Recognizer {
     const bytes = new Uint8Array(got); let o = 0; for (const p of parts) { bytes.set(p, o); o += p.length; }
     const old = this.session, next = await ort.InferenceSession.create(bytes, { executionProviders: ['wasm'], graphOptimizationLevel: 'all' });
     if (this.light !== light) { await next.release(); return this.loading; } // the other one was asked for in the meantime
-    this.session = next; this.pace = 0; await old?.release();
+    this.session = next; this.size = keeps; this.pace = 0; this.forget(); await old?.release();
     await this.infer(new Float32Array(SR)); // warm-up
   }
 
-  reset() { this.len = 0; this.total = 0; this.floor = 0; this.done = 0; } // done: frames whose features are ready
+  reset() { this.len = 0; this.total = 0; this.floor = 0; this.done = 0; this.forget(); } // done: frames whose features are ready
   /** forget everything older than the last `sec` seconds (the reciter restarted: old speech must not leak into the window) */
   cutFrom(sec) { this.floor = Math.max(this.floor || 0, this.len - Math.round(sec * SR)); }
   feed(chunk) {
@@ -131,30 +133,55 @@ export class Recognizer {
     return rh > 0.012 && rh > 0.4 * ra;
   }
 
-  /** features [frames, 80] -> {text, T, lp, V, ph}: letters and sounds as log-probabilities, T rows of 40 ms; null when a newer request took this one's place */
-  async run(feats, frames) {
-    if (frames < 8) return { text: '', T: 0 };
-    let lp, T, ph; const V = VOCAB.length;
-    if (this.phone) { const r = await this.phone.run(feats, frames); if (!r) return null; ({ lp, T, ph } = r); }
-    else {
-      const r = await this.session.run({ x: new ort.Tensor('float32', feats, [1, frames, NBINS]), x_lens: new ort.Tensor('int64', BigInt64Array.of(BigInt(frames)), [1]) });
-      lp = r.log_probs.data; T = r.log_probs.dims[1]; ph = r.phonemes?.data;
-    }
-    let prev = 0, text = '';
-    for (let t = 0; t < T; t++) { let b = 0, bv = -1e9; for (let v = 0; v < V; v++) { const q = lp[t * V + v]; if (q > bv) { bv = q; b = v; } } if (b !== prev && b) text += VOCAB[b]; prev = b; }
-    return { text: text.replace(/\s+/g, ' ').trim(), T, lp, V, ph };
+  /** features [frames, 80] -> {T, lp, V, ph, state}: letters and sounds as log-probabilities, T rows of 40 ms; null when a newer request took this one's place.
+   *  state: what the model keeps in mind of every row. Given back with rows from..to of it, the features only have to be those of the sound that comes after them. */
+  async run(feats, frames, state, from = 0, to = 0) {
+    if (this.phone) return this.phone.run(feats, frames, state, from, to);
+    const num = v => new ort.Tensor('int64', BigInt64Array.of(BigInt(v)), [1]);
+    const r = await this.session.run({ x: new ort.Tensor('float32', feats, [1, frames, NBINS]), state: state || new ort.Tensor('float32', new Float32Array(this.size), [1, 1, this.size]), from: num(from), to: num(to) });
+    return { T: r.log_probs.dims[1], lp: r.log_probs.data, V, ph: r.phonemes.data, state: r.new_state };
   }
-  infer(wave) { const { feats, frames } = fbank(wave); return this.run(feats, frames); }
-  /** The last `sec` seconds. Features are kept from pass to pass, so only new sound costs anything.
-   *  Adds g (the session row where the answer starts) and span ([first sample, samples]). */
+  /** a whole recording -> {text, T, lp, V, ph} */
+  async infer(wave) {
+    const { feats, frames } = fbank(wave); if (frames < 8) return { text: '', T: 0 };
+    const r = await this.run(feats, frames); return r && { ...r, ...read(r.lp, r.T) };
+  }
+  /** what the model kept in mind belongs to another recording, or to another model */
+  forget() { this.kept = null; this.age = (this.age || 0) + 1; }
+  /** the row to go on from: rows before it have heard enough of what follows. If possible between two letters, so that none is heard twice or lost */
+  start(g) {
+    const k = this.kept, at = k ? k.g + k.T - SETTLE : 0; if (at <= g || k.g > g) return g;
+    for (let r = at; r > at - 8 && r > g; r--) if (!best(k.lp, r - k.g) && !best(k.lp, r - k.g - 1)) return r;
+    return at;
+  }
+  /** The last `sec` seconds -> {text, at, T, lp, V} of the row g and those after it, span: [first sample, samples]. Only the newest part goes through the
+   *  model, the rest is known from the pass before: part: {g, T, before} tells which rows were worked out now, and ph has the sounds of these. */
   async recognize(sec) {
     const n = this.len, a = Math.min(n, Math.ceil(Math.max(this.floor, n - Math.round(sec * SR)) / ROW) * ROW), base = this.total - n;
-    const f0 = a / SHIFT, T = Math.floor((n - a + SHIFT / 2) / SHIFT);
+    const f0 = a / SHIFT, frames = Math.floor((n - a + SHIFT / 2) / SHIFT), g = (base + a) / ROW, span = [base + a, n - a];
+    if (frames < 8) return { text: '', T: 0, g, span };
     while (this.done * SHIFT + 280 <= n) frame(this.buf, n, this.done, this.feats, this.done++ * NBINS);
-    for (let f = Math.max(f0, this.done); f < f0 + T; f++) frame(this.buf, n, f, this.feats, f * NBINS); // the last two reach past the end: mirrored now, done properly once the sound is there
-    const out = await this.run(this.feats.slice(f0 * NBINS, (f0 + T) * NBINS), T);
-    return out && { ...out, g: (base + a) / ROW, span: [base + a, n - a] };
+    for (let f = Math.max(f0, this.done); f < f0 + frames; f++) frame(this.buf, n, f, this.feats, f * NBINS); // the last two reach past the end: mirrored now, done properly once the sound is there
+    const { kept: k, age } = this, at = this.start(g), old = at - g; let r;
+    try { r = await this.run(this.feats.slice((f0 + 4 * old) * NBINS, (f0 + frames) * NBINS), frames - 4 * old, ...(old ? [k.state, g - k.g, at - k.g] : [])); }
+    catch (e) { this.forget(); if (old) return this.recognize(sec); throw e; } // (the phone's engine may have lost what it kept: then everything once more)
+    if (!r) return null;
+    const T = old + r.T, lp = new Float32Array(T * V); if (old) lp.set(k.lp.subarray((g - k.g) * V, (at - k.g) * V)); lp.set(r.lp, old * V);
+    if (age === this.age) this.kept = { g, T, lp, state: r.state };
+    return { ...read(lp, T, base + a), T, lp, V, g, span, ph: r.ph, part: { g: at, T: r.T, before: old } };
   }
+}
+/** the most likely letter of row t (0: none) */
+function best(lp, t) { let b = 0; for (let v = 1, o = t * V; v < V; v++) if (lp[o + v] > lp[o + b]) b = v; return b; }
+/** the letters of T rows as text, and when each of its words begins (samples; from: the first row) */
+function read(lp, T, from = 0) {
+  let text = '', prev = 0; const at = [];
+  for (let t = 0; t < T; t++) {
+    const b = best(lp, t), c = VOCAB[b];
+    if (b && b !== prev && (c !== ' ' || (text && !text.endsWith(' ')))) { if (c !== ' ' && (!text || text.endsWith(' '))) at.push(from + t * ROW); text += c; }
+    prev = b;
+  }
+  return { text: text.trimEnd(), at };
 }
 
 /* ---------- Microphone (AudioWorklet, 16 kHz) ---------- */

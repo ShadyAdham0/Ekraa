@@ -1,7 +1,7 @@
 // Offline support: the app keeps working without internet once it has been opened.
 // App code (html, css, js) is fetched fresh when online and kept as a fallback; the large files that never change
 // (speech model, Quran data, fonts, runtime) are served from the cache. Raise the number of BIG when one of them does change.
-const SHELL = 'ekraa-shell-v2', BIG = 'ekraa-files-v3';
+const SHELL = 'ekraa-shell-v2', BIG = 'ekraa-files-v5';
 const BIG_PATHS = /\/(models\/.+\.(onnx|json|txt)|data\/[^/]+\.json|fonts\/|vendor\/)/;
 
 self.addEventListener('install', () => self.skipWaiting());

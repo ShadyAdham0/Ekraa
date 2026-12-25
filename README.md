@@ -15,9 +15,13 @@ Recite the Quran and have every word followed and checked as you say it, on your
     python serve.py            # app at http://localhost:8000  (Chrome / Edge)
     python serve.py --tajweed  # also starts the AI tajweed teacher (helper/; its large model loads when you first use the check)
 
-- Live tracking and spelling check: one 35 MB model (`models/ekraa.int8.onnx`), run in the browser by onnxruntime-web and in
-  the Android app by the phone's own ONNX Runtime. Works offline; nothing leaves your device. A device that needs more than
-  0.8 s for a check goes over to the half-size model by itself (`models/ekraa-light.int8.onnx`; also a switch in Settings).
+- Live tracking and spelling check: one 36 MB model (`models/ekraa.int8.onnx`), run in the browser by onnxruntime-web and in
+  the Android app by the phone's own ONNX Runtime. Works offline; nothing leaves your device. Several times a second it hears
+  the last 6 seconds, but it only works out the newest second or two: what it made of the rest it still has in mind. A device
+  that needs more than 0.4 s for that goes over to the half-size model by itself (`models/ekraa-light.int8.onnx`; also a
+  switch in Settings).
+- You may stop, repeat a word or go back at any time; a mistake once made stays marked. Seeking refuge, the bismillah before a
+  surah, amin and "sadaqa llahu l-azim" may be said and are not judged.
 - Tajweed teacher (optional, checks madd and ghunnah after a session): Muaalem (obadx/muaalem-model-v3_2, MIT) in
   `helper/`.
 - AI advisory: both can make mistakes and are not a replacement for a proficient, authorized teacher (the Quran Muaalem
@@ -35,19 +39,23 @@ quran-transcript, for example the teacher's `helper\.venv` below).
 
 How the model was made: quran-asr-small (33 M values) with a cheaper front end and a small second output, trained to write
 down the same sounds as Muaalem (606 M values, 611 MB) on people's and professional recitations with phone-like noise, and on
-recitations with swapped, missing and repeated syllables, so that it writes what was said and not the verse it knows. The light
-model is made the same way from quran-asr-tiny (17 M values).
+recitations with swapped, missing and repeated syllables, so that it writes what was said and not the verse it knows. In a last
+round it learned that what was said has to score clearly better than the same words with one sound different, which is just the
+comparison the spelling check makes. The light model is made the same way from quran-asr-tiny (17 M values).
 
-How well it does, on a professional reciter it never heard (4,750 words, and 792 words with a sound exchanged), heard the way
-the app hears it: the last seconds again and again, every sound the average of all the checks that covered it:
+How well it does, on a professional reciter it never heard (4,750 words, and 792 words with a sound exchanged). The words are
+heard the way the app hears them: the last seconds again and again, every sound the average of all the checks that covered it.
 
 | | full model | light model | Muaalem |
 |---|---|---|---|
-| sounds that differ from the text | 4.15% | 4.69% | 3.99% |
-| right words marked: yellow / red | 0.7% / 0.8% | 0.9% / 1.1% | |
-| wrong words marked: yellow / red | 10% / 69% | 12% / 63% | |
+| sounds that differ from the text (whole recordings) | 4.2% | 4.8% | 4.0% |
+| right words marked: yellow / red | 0.6% / 0.7% | 0.7% / 1.2% | |
+| wrong words marked: yellow / red | 6% / 83% | 8% / 79% | |
 
-Ordinary voices are harder: of the words in recordings that human reviewers called correct, 2.1% turn yellow and 1.8% red.
+Ordinary voices are harder. In voices it never heard, the full model marks 1.2% of the words that Muaalem hears as written,
+and 68% of those where Muaalem clearly hears something else. Of learners' words judged by experts it marks 2.2% of the 1,245
+right ones, and 15 of the 18 wrong ones. In recordings that human reviewers called correct about every eighth word gets a
+mark; part of these marks are right, the reviewers were lenient.
 
 ## Tajweed teacher (optional)
 
