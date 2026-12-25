@@ -100,8 +100,10 @@ function renderNav() {
     return `<a href="${href}" class="${on ? 'on' : ''}">${ic(i)}<span>${label}</span></a>`;
   }).join('');
 }
+let asked = 0; // how often another page was asked for
 async function router() {
-  closeSheet(); $('#toast')?.classList.remove('on'); await teardown(); renderNav(); // a hint from the last page must not follow you
+  const me = ++asked; closeSheet(); $('#toast')?.classList.remove('on'); await teardown(); if (me !== asked) return; // (meanwhile once more: that one is on show already)
+  renderNav(); // a hint from the last page must not follow you
   const h = (location.hash || '#/').slice(2).split('/');
   const page = h[0] || 'home';
   view.scrollTop = 0;
@@ -178,7 +180,7 @@ function reader(sn, an, mode0) {
   const s = Q.surah(sn); if (!s) return home();
   const startA = Math.max(1, Math.min(s.ayahs.length, an || (D.pos.s === sn ? D.pos.a : 1)));
   D.pos = { s: sn, a: startA }; save();
-  R = { s, sel: startA - 1, mode: mode0 === 'memorize' ? 'memorize' : mode0 === 'listen' ? 'listen' : 'recite', E: [], els: [], ayEls: [], firstE: [], sess: null, listen: null, userScroll: 0 };
+  R = { s, sel: startA - 1, mode: mode0 === 'memorize' ? 'memorize' : mode0 === 'listen' ? 'listen' : 'recite', E: [], els: [], ayEls: [], firstE: [], sess: null, turn: 0, listen: null, userScroll: 0 };
   // build tracked word list
   const E = R.E; s.ayahs.forEach((a, ai) => { R.firstE[ai] = E.length; a.words.forEach((w, wi) => { if (w.n) E.push({ n: w.n, ai, wi }); }); });
   view.innerHTML = `<div class="rd" id="rd">
@@ -212,7 +214,7 @@ function reader(sn, an, mode0) {
   rsc.addEventListener('click', onTextClick);
   const key = e => { if (e.code === 'Space' && !/INPUT|SELECT|TEXTAREA/.test(e.target.tagName)) { e.preventDefault(); onMic(); } };
   document.addEventListener('keydown', key);
-  teardownFns.push(async () => { document.removeEventListener('keydown', key); stopListen(); await stopSession(true); R = null; });
+  const mine = R; teardownFns.push(async () => { document.removeEventListener('keydown', key); stopListen(); await stopSession(true); if (R === mine) R = null; });
   selectAyah(R.sel, true, true);
   if (mode0 === 'recite' || mode0 === 'memorize') { const here = location.hash; setTimeout(() => { if (location.hash === here && !R?.sess?.active) toast('Tap the microphone and start reciting'); }, 400); }
 }
@@ -241,7 +243,7 @@ function renderText() {
   R.els = $$('.w[data-k]'); R.ayEls = $$('.ay');
 }
 function setMode(m, silent) {
-  if (R.sess) stopSession(false);
+  R.turn++; if (R.sess) stopSession(false); // (one that still waits for the model is not started any more)
   stopListen();
   R.mode = m; $$('#modes button').forEach(b => b.classList.toggle('on', b.dataset.m === m));
   const rd = $('#rd'); rd.classList.toggle('mem', m === 'memorize'); rd.classList.toggle('hint', m === 'memorize' && S.hint === 'first');
@@ -365,15 +367,15 @@ function stopListen() { cancelAnimationFrame(raf); player.pause(); if (R) { R.li
 function onMic() {
   if (!R) return;
   if (R.mode === 'listen') { R.listen ? stopListen() : playAyah(R.sel); return; }
-  if (R.sess?.active) stopSession(false); else startSession(R.sel);
+  if (R.sess?.active) stopSession(false); else if (!R.sess) startSession(R.sel); // (a tap while the last words are still being judged was meant to stop as well)
 }
 function stopSessionQuiet() { if (R?.sess?.active) stopSession(true); }
 
 /* ============ RECITATION SESSION ============ */
 async function ensureModel() {
   if (modelReady) return;
-  setHeard('Loading AI model…', true);
-  await loadModel(p => setHeard(`Loading AI model… ${Math.round(p * 100)}%`, true));
+  const turn = R?.turn; setHeard('Loading AI model…', true);
+  await loadModel(p => { if (R?.turn === turn) setHeard(`Loading AI model… ${Math.round(p * 100)}%`, true); });
 }
 async function loadModel(onProgress) {
   const model = rec.load(onProgress, !!S.light).catch(e => { // without the light one, the full one does it
@@ -391,11 +393,11 @@ const makeMic = () => {
 };
 
 async function startSession(ai) {
-  if (R.sess?.active) await stopSession(true);
+  const myR = R, turn = ++R.turn, before = R.sess; R.lastStart = ai;
+  if (before) { stopSession(true); await before.over; closeSheet(); }
   stopListen();
-  const myR = R; R.lastStart = ai;
   try { await ensureModel(); } catch (e) { console.error(e); toast('Could not load the AI model'); setHeard('Model failed to load', true); return; }
-  if (R !== myR) return; // navigated away while loading
+  if (R !== myR || R.turn !== turn) return; // the page was left, or another start asked for, meanwhile. Only the session in R.sess can be stopped: a second one would leave the first one's microphone open
   const s = R.s, startIdx = R.firstE[ai];
   const sess = R.sess = { active: true, tr: new Tracker(R.E, startIdx), startAi: ai, mic: makeMic(), busy: false, lastTotal: 0, lastVoice: 0, settled: true, win: 6, noMatch: 0, counted: new Set(), t0: performance.now(), level: 0, shownWords: 0, lastNow: -1, chunks: [], samples: 0, ayahEnd: {}, ayahStart: {}, restart: {}, credited: new Set(), judge: null, voiced: 0, peak: 0 };
   if (S.judge) newJudge(sess, startIdx);
@@ -405,7 +407,7 @@ async function startSession(ai) {
   try {
     await sess.mic.start(c => { rec.feed(c); sess.chunks.push(c); sess.samples += c.length; }, (l, dt) => { sess.judge?.level(l, dt || 0, sess.samples); sess.level = l; sess.peak = Math.max((sess.peak || 0) * 0.9997, l); if (l > Math.max(0.008, 0.15 * sess.peak)) sess.voiced += dt; if (l > 0.01) { sess.lastVoice = performance.now(); sess.settled = false; } $('#mw')?.style.setProperty('--lvl', Math.min(1, l * 9).toFixed(2)); if (rec.phone) pass(sess); });
   } catch (e) {
-    if (!sess.active) { sess.mic.stop(); return; }
+    sess.mic.stop(); if (!sess.active) return; // (it may be open: what follows the permission can fail too)
     sess.active = false; R.sess = null; drawMic();
     toast(e.name === 'NotAllowedError' ? 'Microphone blocked — allow access in the address bar' : 'No microphone found');
     setHeard('Microphone unavailable', true); return;
@@ -586,15 +588,20 @@ function keepAwake(on) {
 }
 document.addEventListener('visibilitychange', () => { if (!document.hidden && R?.sess?.active && R.sess.awake) keepAwake(true); }); // the browser drops it when the page is out of sight
 
-async function stopSession(silent) {
-  const sess = R?.sess; if (!sess || !sess.active) return;
+/** sess.over: a promise, kept when the last words are judged; R.sess stays until then */
+function stopSession(silent) {
+  const view = R, sess = view?.sess;
+  if (sess?.active) return sess.over = endSession(sess, silent).catch(e => { console.error(e); view.sess = null; });
+}
+async function endSession(sess, silent) {
+  const heardAll = !sess.busy && sess.settled && performance.now() - sess.lastVoice > 2500; // it has been silent for so long that pass() had nothing left to do
   sess.active = false; clearInterval(sess.timer); keepAwake(false);
   try { sess.mic.stop(); } catch {}
   if (!silent) (sess.finishing ? sfx.done : sfx.stop).call(sfx);
   const view = R, judge = sess.judge;
   if (judge) { // the last words were said after the last pass
     while (sess.busy) await sleep(20);
-    try { const out = rec.total > sess.lastTotal && await rec.recognize(Math.max(sess.win, sess.samples / 16000 - judge.sounds.n * 0.04 + 2)); if (out?.ph) judge.sounds.add(out.part.g, out.part.T, out.ph, out.part.before); } catch (e) { console.warn('last pass', e); }
+    try { const out = !heardAll && rec.total > sess.lastTotal && await rec.recognize(Math.min(28, Math.max(sess.win, sess.samples / 16000 - judge.sounds.n * 0.04 + 2))); if (out?.ph) /* (the phone's engine takes 30 s at most) */ judge.sounds.add(out.part.g, out.part.T, out.ph, out.part.before); } catch (e) { console.warn('last pass', e); }
   } else await sleep(0);
   if (R !== view || !$('#mic')) return;
   const tr = sess.tr; tr.closeOut();
@@ -666,9 +673,11 @@ function searchPage() {
   teardownFns.push(stop);
   $('#orb').onclick = async () => {
     if (live) { stop(); $('#sst').textContent = 'Stopped'; return; }
+    const orb = $('#orb');
     try { $('#sst').textContent = 'Loading AI model…'; await ensureModel(); } catch { $('#sst').textContent = 'Could not load AI model'; return; }
+    if (live || !orb.isConnected) return; // tapped twice, or the page was left, while the model was loading
     rec.reset(); const mic = makeMic(), L = live = { mic, busy: false, last: 0, t0: performance.now(), lastVoice: 0 };
-    try { await mic.start(c => rec.feed(c), l => { live && (live.lastVoice = l > 0.015 ? performance.now() : live.lastVoice); $('#orb')?.style.setProperty('--lvl', Math.min(1, l * 9).toFixed(2)); }); } catch { if (L.stop) { mic.stop(); return; } live = null; $('#sst').textContent = 'Microphone unavailable — allow access and retry'; return; }
+    try { await mic.start(c => rec.feed(c), l => { live && (live.lastVoice = l > 0.015 ? performance.now() : live.lastVoice); $('#orb')?.style.setProperty('--lvl', Math.min(1, l * 9).toFixed(2)); }); } catch { mic.stop(); if (L.stop) return; live = null; $('#sst').textContent = 'Microphone unavailable — allow access and retry'; return; }
     if (L.stop) { mic.stop(); return; } // stopped, or the page was left, while the microphone was opening
     $('#sst').textContent = 'Listening… recite now';
     L.timer = setInterval(async () => {
