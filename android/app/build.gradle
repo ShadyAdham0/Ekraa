@@ -3,18 +3,18 @@ plugins { id 'com.android.application' }
 // The web app (one folder up) is packed into the APK as assets, models included, so the phone needs no server.
 def web = rootProject.projectDir.parentFile
 def webAssets = layout.buildDirectory.dir('webassets')
-tasks.register('copyWebApp', Copy) {
+tasks.register('copyWebApp', Sync) { // Sync: files no longer listed are removed from the APK too
     from(web) {
         include 'index.html', 'logo.svg', 'logo.png', 'manifest.webmanifest'
         include 'css/**', 'js/**', 'fonts/**', 'vendor/**'
         include 'data/quran.json', 'data/phonemes.json'
-        include 'models/quran-asr-small.int8.onnx', 'models/tokens.txt', 'models/LICENSE-quran-asr-small.txt'
-        include 'models/judge/judge.web.onnx', 'models/judge/phonemes.json'
+        include 'models/ekraa.int8.onnx', 'models/ekraa-light.int8.onnx' // the names are also in Engine.java, which runs them
+        include 'models/LICENSE*', 'models/judge/phonemes.json'
     }
     into webAssets
     doFirst {
-        ['data/quran.json', 'data/phonemes.json', 'models/judge/judge.web.onnx'].each {
-            if (!new File(web, it).exists()) throw new GradleException("Missing $it: see deploy/README.md (tools/build_data.py, tools/build_phonemes.py, tools/fix_judge_for_web.py)")
+        ['data/quran.json', 'data/phonemes.json', 'models/ekraa.int8.onnx', 'models/ekraa-light.int8.onnx'].each {
+            if (!new File(web, it).exists()) throw new GradleException("Missing $it: see deploy/README.md (tools/build_data.py, tools/build_phonemes.py)")
         }
     }
 }
@@ -29,6 +29,7 @@ android {
         targetSdk 36
         versionCode 1
         versionName '1.0'
+        ndk { abiFilters 'arm64-v8a', 'armeabi-v7a' } // phones only: drops the emulator copies of the engine
     }
     sourceSets { main { assets.srcDirs += webAssets } }
     androidResources { noCompress += ['onnx', 'wasm', 'woff2'] } // read straight from the APK, not unpacked first
@@ -38,4 +39,7 @@ android {
     }
 }
 
-dependencies { implementation 'androidx.webkit:webkit:1.14.0' }
+dependencies {
+    implementation 'androidx.webkit:webkit:1.14.0'
+    implementation 'com.microsoft.onnxruntime:onnxruntime-android:1.20.0' // runs the speech model natively (Engine.java)
+}

@@ -68,7 +68,7 @@ if '--tajweed' in sys.argv:  # also start the local AI tajweed helper (needs hel
     import subprocess, os
     py = os.path.join(os.path.dirname(__file__), 'helper', '.venv', 'Scripts', 'python.exe')
     if os.path.exists(py):
-        subprocess.Popen([py, os.path.join(os.path.dirname(__file__), 'helper', 'server.py')]); print('Starting AI tajweed helper on http://127.0.0.1:8765 (model loads in ~30 s)')
+        subprocess.Popen([py, os.path.join(os.path.dirname(__file__), 'helper', 'server.py')]); print('Starting AI tajweed helper on http://127.0.0.1:8765 (its model loads when the check is first used)')
     else: print('helper/.venv not found - tajweed helper not started')
 
 

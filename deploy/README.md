@@ -1,38 +1,36 @@
 # Ekraa on phones: everything runs on the user's device
 
-The app is a website that installs to the home screen. Once opened it works offline, and the spelling judge runs on
-the phone itself: nothing is sent to a server. No judge server is needed.
+The app is a website that installs to the home screen. Once opened it works offline: following the recitation and checking
+the spelling both run on the phone itself, and nothing is sent to a server. (On Android there is also an app, see
+"Android app" in the main README; it uses the phone's own engine and is faster.)
 
 ## What runs where
 
 | Part | Size | Runs |
 |---|---|---|
 | App (pages, fonts, runtime) | ~12 MB | phone, kept offline by `sw.js` |
-| Live follower model | 36 MB | phone (`js/asr.js`) |
-| Quran text and reference sounds | ~5 MB | phone (`data/quran.json`, `data/phonemes.json`) |
-| Spelling judge model | 611 MB, downloaded once from Settings | phone (`js/judge-worker.js`) |
-
-The judge needs about 1 GB of free memory; on older phones it may be slow or fail to load, and the app then works
-without it (the live follower still runs). The Windows app keeps using its built-in judge.
+| Speech model: live follower and spelling judge | 36 MB | phone (`js/asr.js`, `js/judge.js`) |
+| Half-size model, fetched only by devices that are too slow for the other | 18 MB | phone |
+| Quran text and reference sounds | ~3.5 MB | phone (`data/quran.json`, `data/phonemes.json`) |
 
 ## Publishing
 
 1. Create the data: `python tools/build_data.py` and `helper\.venv\Scripts\python.exe tools/build_phonemes.py`.
-2. Publish on an HTTPS static host (Cloudflare Pages, Netlify, GitHub Pages):
-   `index.html logo.svg logo.png manifest.webmanifest sw.js css/ js/ fonts/ vendor/ data/ models/quran-asr-small.int8.onnx models/tokens.txt models/judge/phonemes.json`
-   plus `deploy/_headers` copied into the published folder (lets the models use several threads).
-3. The 611 MB judge model is larger than most static hosts allow for one file. Put `models/judge/judge.int8.onnx`
-   on storage that allows large files and cross-origin downloads (for example a Hugging Face model repository or
-   Cloudflare R2), and give its link in a `config.json` next to `index.html`:
+2. Publish on an HTTPS static host that takes files of 36 MB. GitHub Pages does (up to 100 MB per file, and about 100 GB of
+   downloads a month, which is some 2,000 first visits); Cloudflare Pages stops at 25 MB per file; Netlify documents no limit,
+   but its staff advise files of up to 10 MB:
+   `index.html logo.svg logo.png manifest.webmanifest sw.js css/ js/ fonts/ vendor/ data/ models/ekraa.int8.onnx models/ekraa-light.int8.onnx models/LICENSE-ekraa.txt models/LICENSE-quran-asr-small.txt models/judge/phonemes.json`
+   plus `deploy/_headers` copied into the published folder (lets the model use several threads; GitHub Pages cannot set
+   these headers, so the model runs slower there).
 
-       { "judgeModel": "https://.../judge.int8.onnx" }
+On a phone: open the site in Chrome (Android) or Safari (iPhone) and choose "Add to Home screen".
 
-On a phone: open the site in Chrome (Android) or Safari (iPhone), choose "Add to Home screen", then in Settings tap
-"Download" under "Judge on this device".
+When the model or the data changes later, raise the number of `BIG` in `sw.js`, so that phones fetch the new files.
 
 Publishing the site shares the Quran text files; see "Quran text" in the main README.
 
-## Optional: a judge server instead
+## Optional: a server for the tajweed teacher
 
-`deploy/Dockerfile` packages the judge as a server (`EKRAA_PUBLIC=1`, `EKRAA_ORIGINS=<the site>`), for phones that
-cannot run it themselves. Set its address in the app's Settings ("Judge server") or as `"judge"` in `config.json`.
+`deploy/Dockerfile` packages the large model of the tajweed teacher (madd and ghunnah after a session) as a server
+(`EKRAA_PUBLIC=1`, `EKRAA_ORIGINS=<the site>`). Set its address in the app's Settings ("Tajweed teacher server") or as
+`"judge"` in `config.json`. The recitation is sent to that server when the user taps "Check tajweed".

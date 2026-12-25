@@ -1,6 +1,7 @@
 import { Recognizer, Mic, scoreWords } from './asr.js';
 import { Quran, RULES, RECITERS, ayahAudioUrl, wordAudioUrl, normWord, skel, wordCost } from './data.js';
 import { Tracker, ST } from './tracker.js';
+import { Judge, loadRef } from './judge.js';
 import { sfx } from './sfx.js';
 
 /* ============ helpers ============ */
@@ -47,6 +48,8 @@ try { D = JSON.parse(localStorage.getItem('tarteel.v2')); } catch {}
 D = { ...DEF, ...(D || {}), settings: { ...DEF.settings, ...((D || {}).settings || {}) } };
 const save = () => { try { localStorage.setItem('tarteel.v2', JSON.stringify(D)); } catch {} };
 const S = D.settings; sfx.enabled = S.sfx !== false;
+/** Sessions are recorded only where the page comes from the user's own PC (Ekraa.exe or serve.py, also in its --phone mode at home): on a web site the recording would go to its server */
+const OWN_PC = /^(localhost|127\.0\.0\.1|10\.[\d.]+|192\.168\.[\d.]+|172\.(1[6-9]|2\d|3[01])\.[\d.]+)$/.test(location.hostname);
 
 function applyTheme() {
   const r = document.documentElement;
@@ -244,7 +247,8 @@ function setMode(m, silent) {
   setHeard(m === 'listen' ? 'Press play to listen' : m === 'memorize' ? 'Recite from memory — words appear as you say them' : 'Tap the microphone and recite', true);
   $('#ls').innerHTML = '';
 }
-function resetWords(from = 0) { R.els.forEach((el, i) => { if (i >= from) { el.classList.remove('ok', 'wait', 'letter', 'wrong', 'skip', 'sperr', 'now', 'peek', 'playing'); el.removeAttribute('data-h'); el.removeAttribute('data-j'); } }); }
+/** back to unmarked, from this word on; with the session's tracker, mistakes stay */
+function resetWords(from = 0, tr) { R.els.forEach((el, i) => { if (i >= from && !(tr?.st[i] >= ST.LETTER)) { el.classList.remove('ok', 'wait', 'letter', 'wrong', 'skip', 'sperr', 'now', 'peek', 'playing'); el.removeAttribute('data-h'); el.removeAttribute('data-j'); } }); }
 function drawMic() {
   const on = !!R.sess?.active, listen = R.mode === 'listen', playing = !!R.listen;
   $('#mw').classList.toggle('on', on); $('#mic').innerHTML = ic(listen ? (playing ? 'pause' : 'play') : (on ? 'stop' : 'mic'));
@@ -260,7 +264,7 @@ function selectAyah(ai, quiet, init) {
 }
 function moveAyah(d) {
   const to = R.sel + d; if (to < 0 || to >= R.s.ayahs.length) return;
-  if (R.sess?.active) { const idx = R.firstE[to]; R.sess.tr.jump(idx); resetWords(idx); R.sess.counted.clear(); R.sess.jp = { a: R.s.ayahs[to].i, w: 0 }; rec.reset(); }
+  if (R.sess?.active) { const idx = R.firstE[to]; R.sess.tr.jump(idx); resetWords(idx, R.sess.tr); R.sess.counted.clear(); if (R.sess.judge) newJudge(R.sess, idx); rec.cutFrom(0); }
   if (R.listen) { selectAyah(to); playAyah(to); return; }
   selectAyah(to);
 }
@@ -367,9 +371,16 @@ function stopSessionQuiet() { if (R?.sess?.active) stopSession(true); }
 async function ensureModel() {
   if (modelReady) return;
   setHeard('Loading AI model…', true);
-  await rec.load(p => setHeard(`Loading AI model… ${Math.round(p * 100)}%`, true));
-  modelReady = true;
+  await loadModel(p => setHeard(`Loading AI model… ${Math.round(p * 100)}%`, true));
 }
+async function loadModel(onProgress) {
+  const model = rec.load(onProgress, !!S.light).catch(e => { // without the light one, the full one does it
+    if (!S.light) throw e;
+    console.warn('light model', e); S.light = false; save(); toast('The light model could not be loaded'); return rec.load(onProgress);
+  });
+  await Promise.all([model, loadRef()]); modelReady = true;
+}
+const SLOW = 800; // ms for one check of the last 4 seconds: a device that needs longer goes over to the light model by itself
 const makeMic = () => {
   if (window.__tarteelTestAudio) { // test hook: stream a prerecorded Float32Array as if it came from the microphone
     return { async start(onChunk, onLevel) { const a = window.__tarteelTestAudio; let p = 0; this.t = setInterval(() => { const c = a.subarray(p, p + 1600); p += 1600; if (c.length) { onChunk(c); let s = 0; for (const v of c) s += v * v; onLevel?.(Math.sqrt(s / c.length), c.length / 16000); } else { onChunk(new Float32Array(1600)); onLevel?.(0); } }, 100); }, stop() { clearInterval(this.t); } };
@@ -384,12 +395,13 @@ async function startSession(ai) {
   try { await ensureModel(); } catch (e) { console.error(e); toast('Could not load the AI model'); setHeard('Model failed to load', true); return; }
   if (R !== myR) return; // navigated away while loading
   const s = R.s, startIdx = R.firstE[ai];
-  const sess = R.sess = { active: true, tr: new Tracker(R.E, startIdx), startAi: ai, mic: makeMic(), busy: false, lastTotal: 0, lastVoice: 0, settled: true, win: 6, noMatch: 0, counted: new Set(), t0: performance.now(), level: 0, shownWords: 0, lastNow: -1, chunks: [], samples: 0, ayahEnd: {}, ayahStart: {}, restart: {}, credited: new Set(), seg: null, quiet: 0, queue: [], working: null, jp: { a: R.s.ayahs[ai].i, w: 0 }, judgeOn: false, voiced: 0, peak: 0 };
+  const sess = R.sess = { active: true, tr: new Tracker(R.E, startIdx), startAi: ai, mic: makeMic(), busy: false, lastTotal: 0, lastVoice: 0, settled: true, win: 6, noMatch: 0, counted: new Set(), t0: performance.now(), level: 0, shownWords: 0, lastNow: -1, chunks: [], samples: 0, ayahEnd: {}, ayahStart: {}, restart: {}, credited: new Set(), judge: null, voiced: 0, peak: 0 };
+  if (S.judge) newJudge(sess, startIdx);
   clearTajweedMarks();
   resetWords(startIdx); rec.reset();
   if (S.sfx) { sfx.prime(); sfx.start(); await sleep(280); } // chime first, so it is not picked up as recitation
   try {
-    await sess.mic.start(c => { rec.feed(c); sess.chunks.push(c); sess.samples += c.length; }, (l, dt) => { segment(sess, l, dt || 0); sess.level = l; sess.peak = Math.max((sess.peak || 0) * 0.9997, l); if (l > Math.max(0.008, 0.15 * sess.peak)) sess.voiced += dt; if (l > 0.01) { sess.lastVoice = performance.now(); sess.settled = false; } $('#mw')?.style.setProperty('--lvl', Math.min(1, l * 9).toFixed(2)); });
+    await sess.mic.start(c => { rec.feed(c); sess.chunks.push(c); sess.samples += c.length; }, (l, dt) => { sess.judge?.level(l, dt || 0, sess.samples); sess.level = l; sess.peak = Math.max((sess.peak || 0) * 0.9997, l); if (l > Math.max(0.008, 0.15 * sess.peak)) sess.voiced += dt; if (l > 0.01) { sess.lastVoice = performance.now(); sess.settled = false; } $('#mw')?.style.setProperty('--lvl', Math.min(1, l * 9).toFixed(2)); });
   } catch (e) {
     sess.active = false; R.sess = null; drawMic();
     toast(e.name === 'NotAllowedError' ? 'Microphone blocked — allow access in the address bar' : 'No microphone found');
@@ -397,7 +409,6 @@ async function startSession(ai) {
   }
   drawMic(); setHeard(R.mode === 'memorize' ? 'Listening… recite from memory' : 'Listening… start reciting', true);
   paintNow();
-  if (S.judge) helperStatus().then(st => { sess.judgeOn = !!st?.ready; if (!st?.ready) toast(st ? 'Spelling judge is still loading…' : 'Spelling judge is off: download it in Settings to check every word'); });
   sess.timer = setInterval(() => pass(sess), 90);
 }
 async function pass(sess) {
@@ -412,28 +423,37 @@ async function pass(sess) {
   sess.busy = true; sess.lastTotal = rec.total;
   const quiet = now - sess.lastVoice > 700;
   try {
-    const t0 = performance.now(), win = sess.win;
-    const total = sess.samples, len = rec.tail(win).length;
+    const t0 = performance.now(), win = sess.win, hc = rec.headCut(win), voiced = sess.voiced; sess.voiced = 0;
     const out = await rec.recognize(win);
     const ms = performance.now() - t0;
-    if (!sess.active) return;
+    if (!sess.active || !out) return;
+    if (out.ph) sess.judge?.sounds.add(out.g, out.T, out.ph); else if (out.T) sess.judge = null; // (T is 0 when there was too little to listen to)
     if (ms > 480 && sess.win > 4) sess.win = 4; // slow device: shrink the window
+    const times = sess.times ||= []; if (times.push(ms) > 9) times.shift();
+    rec.pace = [...times].sort((a, b) => a - b)[times.length >> 1]; // the usual time of a check (the first ones may be slow), shown in Settings
+    if (S.light === undefined && times.length === 9 && rec.pace > SLOW) { S.light = true; save(); loadModel().then(() => S.light && toast('This device is a little slow: using the light model now')).catch(() => {}); }
     if (quiet) sess.settled = true;
     const tr = sess.tr;
-    const voiced = sess.voiced; sess.voiced = 0;
-    const hc = rec.headCut(win); (sess.log ||= []).push({ t: out.text, h: hc, o: !quiet, v: +voiced.toFixed(3) });
+    (sess.log ||= []).push({ t: out.text, h: hc, o: !quiet, v: +voiced.toFixed(3) });
     const said = stripOpening(sess, out.text, hc); // a spoken opening (seeking refuge, bismillah) is welcome but not part of the text
-    const changed = tr.update(said, { headCut: hc, tailOpen: !quiet, voiced, score: ws => scoreWords(out, ws), span: [total - len, len] });
+    const changed = tr.update(said, { headCut: hc, tailOpen: !quiet, voiced, score: ws => scoreWords(out, ws), span: out.span });
     if (tr.rewound) { // the reciter went back and repeated: clear that stretch and follow them
       const rw = tr.rewound; tr.rewound = null;
       const ai0 = R.E[rw.from].ai; sess.restart[ai0] = Math.max(sess.ayahEnd[ai0] ?? 0, sess.samples - 6 * 16000);
       R.s.ayahs.forEach((_, ai) => { if (ai >= ai0 && ai <= R.E[Math.min(rw.to, R.E.length - 1)].ai) { sess.counted.delete(ai); delete sess.ayahEnd[ai]; if (ai > ai0) delete sess.ayahStart[ai]; } });
       sess.settled = false; sess.finishing = 0; R.userScroll = 0;
-      sess.jp = { a: R.s.ayahs[R.E[rw.from].ai].i, w: R.E[rw.from].wi };
+      const at = wordAt(rw.from); sess.judge?.move(at.a, at.w);
       cutAtPause(); // drop the old recitation from the audio window so it can't pull the cursor forward again
     }
+    if (tr.leapt && sess.judge) { // a passage was left out: the judge goes on after it
+      const { from, to } = tr.leapt, at = wordAt(to), skipped = [];
+      for (let e = from; e < to; e++) if (tr.skipObs[e] && !tr.okSeen[e]) skipped.push(wordAt(e));
+      sess.judge.move(at.a, at.w); applyJudgement(sess, { words: [], skipped });
+    }
     if (R.s.n === 1) for (let e = tr.start; e < R.firstE[1]; e++) if (tr.st[e] === ST.SKIPPED) { tr.st[e] = ST.PENDING; tr.fin[e] = 1; R.els[e]?.classList.remove('skip'); }
-    paintChanges(changed); paintNow(); updateStats();
+    paintChanges(changed);
+    if (sess.judge) { applyJudgement(sess, sess.judge.rule()); sess.judge.cursor = wordAt(tr.last + 1); }
+    paintNow(); updateStats();
     if (S.showHeard && out.text) setHeard(out.text);
     // lost position? (user jumped elsewhere) -> relocate
     const nw = out.text.split(' ').filter(Boolean).length;
@@ -482,7 +502,7 @@ function paintChanges(changed) {
     const el = R.els[e]; if (!el || el.dataset.j) continue; const st = tr.st[e]; // words the judge has ruled on keep its ruling
     const was = el.classList.contains('letter') || el.classList.contains('wrong') || el.classList.contains('skip');
     el.classList.remove('ok', 'wait', 'letter', 'wrong', 'skip');
-    if (R.sess?.judgeOn) { if (st !== ST.PENDING) el.classList.add('wait'); el.removeAttribute('data-h'); continue; } // the judge decides every colour; until then a word is only 'wait'
+    if (R.sess?.judge) { if (st !== ST.PENDING) el.classList.add('wait'); el.removeAttribute('data-h'); continue; } // the judge decides every colour; until then a word is only 'wait'
     if (st === ST.OK) el.classList.add('ok');
     else if (st === ST.LETTER) { el.classList.add('letter'); if (tr.heard[e]) el.dataset.h = tr.heard[e]; else el.removeAttribute('data-h'); }
     else if (st === ST.WRONG) { el.classList.add('wrong'); el.dataset.h = tr.heard[e]; }
@@ -533,7 +553,7 @@ function relocate(sess, text) {
     const ai = loc.ayahIdx - a0, idx = R.firstE[ai] + loc.word - loc.k + 1;
     // a jump far back needs a clear, long match: repeated phrases (الرحمن الرحيم, ...) must not send the cursor to an old ayah
     const farBack = idx < sess.tr.ptr - 12 && !(loc.cost <= 0.08 && loc.k >= 5);
-    if (Math.abs(idx - sess.tr.ptr) > 6 && !farBack) { sess.tr.jump(Math.max(0, idx)); sess.counted.clear(); sess.jp = { a: s.ayahs[ai].i, w: R.E[Math.max(0, idx)].wi }; paintNow(); toast(`Jumped to ayah ${s.ayahs[ai].i}`); }
+    if (Math.abs(idx - sess.tr.ptr) > 6 && !farBack) { const at = wordAt(Math.max(0, idx)); sess.tr.jump(Math.max(0, idx)); sess.counted.clear(); sess.judge?.move(at.a, at.w); paintNow(); toast(`Jumped to ayah ${s.ayahs[ai].i}`); }
     return;
   }
   loc = Q.locate(text, null);
@@ -555,16 +575,20 @@ async function stopSession(silent) {
   sess.active = false; clearInterval(sess.timer);
   try { sess.mic.stop(); } catch {}
   if (!silent) (sess.finishing ? sfx.done : sfx.stop).call(sfx);
-  await sleep(0);
+  const view = R, judge = sess.judge;
+  if (judge) { // the last words were said after the last pass
+    while (sess.busy) await sleep(20);
+    try { const out = rec.total > sess.lastTotal && await rec.recognize(Math.max(sess.win, sess.samples / 16000 - judge.sounds.n * 0.04 + 2)); if (out?.ph) judge.sounds.add(out.g, out.T, out.ph); } catch (e) { console.warn('last pass', e); }
+  } else await sleep(0);
+  if (R !== view || !$('#mic')) return;
   const tr = sess.tr; tr.closeOut();
-  if (S.judge && sess.judgeOn) {
-    if (sess.seg !== null) { sess.queue.push([sess.seg, sess.samples]); sess.seg = null; }
-    if (sess.queue.length || sess.working) { setHeard('Checking your recitation…', true); paintChanges([...Array(R.E.length).keys()].filter(i => i >= tr.start && i <= tr.last)); await Promise.race([runJudge(sess), sleep(90000)]); }
+  if (judge) {
+    applyJudgement(sess, judge.rule(true));
+    for (const [k, r] of sess.ruled) { tr.st[k] = r.st; tr.fin[k] = 1; tr.start = Math.min(tr.start, k); tr.last = Math.max(tr.last, k); } // every ruling counts, also past the place the reciter went back to
     // what the judge did not hear is neither right nor wrong: don't count it as correct
-    for (let e = tr.start; e <= tr.last; e++) if (tr.st[e] === ST.OK && R.els[e] && !R.els[e].dataset.j) { tr.st[e] = ST.PENDING; R.els[e].classList.remove('ok'); R.els[e].classList.add('wait'); }
+    for (let e = tr.start; e <= tr.last; e++) if (tr.st[e] !== ST.PENDING && R.els[e] && !R.els[e].dataset.j) { tr.st[e] = ST.PENDING; R.els[e].classList.remove('ok', 'letter', 'wrong', 'skip'); R.els[e].classList.add('wait'); }
   }
-  if (!R || !$('#mic')) return;
-  paintChanges([...Array(R.E.length).keys()].filter(i => i >= tr.start && i <= tr.last && !(S.judge && sess.judgeOn && tr.st[i] === ST.PENDING)));
+  paintChanges([...Array(R.E.length).keys()].filter(i => i >= tr.start && i <= tr.last && !(judge && tr.st[i] === ST.PENDING)));
   R.els[sess.lastNow]?.classList.remove('now');
   drawMic(); $('#mw')?.style.setProperty('--lvl', 0); $$('.ay.curr').forEach(x => x.classList.remove('curr'));
   setHeard(R.mode === 'memorize' ? 'Recite from memory — words appear as you say them' : 'Tap the microphone and recite', true);
@@ -584,8 +608,8 @@ async function stopSession(silent) {
   for (let e = tr.start; e <= tr.last; e++) if (tr.st[e] === ST.OK) { const E = R.E[e], key = `${R.s.n}:${R.s.ayahs[E.ai].i}:${E.wi + 1}`; if (D.mistakes[key]) { D.mistakes[key].c--; if (D.mistakes[key].c <= 0) delete D.mistakes[key]; } }
   D.sessions.push({ t: Date.now(), s: R.s.n, from: R.s.ayahs[sess.startAi].i, to: R.s.ayahs[R.E[Math.min(tr.last, R.E.length - 1)].ai].i, acc, secs, ...st });
   D.sessions = D.sessions.slice(-200); save();
-  const sid = Date.now(); if (S.saveAudio) saveRecording(sess, sid); // local only, for checking missed mistakes
-  try { const E = R.E; fetch('/__log?id=' + sid, { method: 'POST', body: JSON.stringify({ surah: R.s.n, startAyah: R.s.ayahs[sess.startAi].i, words: E.slice(tr.start, tr.last + 1).map(w => w.n), states: [...tr.st].slice(tr.start, tr.last + 1), passes: sess.log || [] }) }).catch(() => {}); } catch {} // local debug recording (text only, no audio)
+  const sid = Date.now(); if (OWN_PC && S.saveAudio) saveRecording(sess, sid); // for checking missed mistakes
+  if (OWN_PC) try { const E = R.E; fetch('/__log?id=' + sid, { method: 'POST', body: JSON.stringify({ surah: R.s.n, startAyah: R.s.ayahs[sess.startAi].i, words: E.slice(tr.start, tr.last + 1).map(w => w.n), states: [...tr.st].slice(tr.start, tr.last + 1), passes: sess.log || [] }) }).catch(() => {}); } catch {} // local debug recording (text only, no audio)
   R.last = { chunks: sess.chunks, ayahEnd: sess.ayahEnd, ayahStart: sess.ayahStart, restart: sess.restart, startAi: sess.startAi, counted: [...sess.counted].sort((a, b) => a - b), samples: sess.samples };
   R.sess = null;
   if (!silent) summarySheet(acc, st, items, secs);
@@ -634,7 +658,7 @@ function searchPage() {
     L.timer = setInterval(async () => {
       if (L.busy || L.stop || rec.total - L.last < 4800) return; L.busy = true; L.last = rec.total;
       try {
-        const out = await rec.recognize(10); if (L.stop) return;
+        const out = await rec.recognize(10); if (L.stop || !out) return;
         $('#sheard').textContent = out.text;
         const loc = Q.locate(out.text, null);
         const list = Q.search(out.text, 6);
@@ -677,11 +701,10 @@ function settingsBody(compact) {
     ${sw('tajweed', 'Tajweed colors', 'Color-coded rules in the text')}
     ${Q.surah(1).ayahs[0].e ? sw('translation', 'Show translation', 'In verse-by-verse layout') : ''}
     ${sw('showHeard', 'Show what the AI hears', 'Live transcript while reciting')}
-    ${sw('saveAudio', 'Save my recitations', 'Keeps audio of the last 20 sessions on this PC, to check missed mistakes')}
-    ${sw('judge', 'Spelling judge', 'Checks every word you recite for wrong letters and vowels')}
-    <div class="set"><div class="grow"><b>Judge on this device</b><div class="mut sm" id="djInfo">Checks your recitation without internet once downloaded (about 611 MB, needs about 1 GB of free memory).</div>
-      <div class="row" style="margin-top:8px;gap:8px"><button class="btn sm" id="djGet">Download</button><button class="btn sm ghost" id="djDel" hidden>Remove</button></div></div></div>
-    <div class="set"><div class="grow"><b>Judge server</b><div class="mut sm">Leave empty to use the default${location.protocol === 'https:' ? '' : ' (this computer)'}. An online judge must start with https://</div>
+    ${OWN_PC ? sw('saveAudio', 'Save my recitations', 'Keeps audio of the last 20 sessions on this PC, to check missed mistakes') : ''}
+    ${sw('judge', 'Spelling judge', 'Checks every word you recite for wrong letters and vowels, on this device and without internet')}
+    ${sw('light', 'Light model', 'Half the size and faster, but a little less exact. A slow device turns it on by itself')}
+    <div class="set"><div class="grow"><b>Tajweed teacher server</b><div class="mut sm">For the check of madd and ghunnah after a session. Leave empty to use the default${location.protocol === 'https:' ? '' : ' (this computer)'}. An online one must start with https://</div>
       <input id="judgeUrl" class="field" style="margin-top:8px;width:100%" placeholder="${esc(HELPER)}" value="${esc(S.judgeUrl || '')}" inputmode="url" autocomplete="off" spellcheck="false"></div></div>
     ${sw('sfx', 'Sound effects', 'Chimes for start, finished ayah and mistakes')}
     ${sel('hint', 'Memorize hints', [['first', 'First letter'], ['none', 'Blank']])}
@@ -692,27 +715,14 @@ function settingsBody(compact) {
     ${compact ? '' : sel('goal', 'Daily goal', [[3, '3 ayat'], [5, '5 ayat'], [10, '10 ayat'], [20, '20 ayat'], [50, '50 ayat']])}`;
 }
 function bindSettings(root) {
-  const djInfo = $('#djInfo', root), djGet = $('#djGet', root), djDel = $('#djDel', root);
-  const djShow = async () => { if (!djGet || !navigator.storage?.getDirectory) { if (djInfo) djInfo.textContent = 'This browser cannot keep the judge on the device.'; return; } const d = await dev('status'); djGet.hidden = d.stored; djDel.hidden = !d.stored || d.bundled; if (d.bundled) djInfo.textContent = 'Included in this app: every word is checked on the phone, without internet.'; else if (d.stored) djInfo.textContent = 'Downloaded. Used when no judge runs on this computer or at a server address.'; };
-  if (djGet) {
-    djShow();
-    djGet.onclick = async () => {
-      djGet.disabled = true; navigator.storage?.persist?.(); // ask the browser to keep it
-      const r = await Promise.race([dev('load', {}, p => { djInfo.textContent = p.downloading !== undefined ? `Downloading… ${Math.round(p.downloading * 100)}%` : 'Preparing the judge…'; }), sleep(10 * 60e3).then(() => ({ ok: false, error: 'this device took too long to prepare it' }))]);
-      djGet.disabled = false;
-      if (!r.ok) { djInfo.textContent = 'Could not download: ' + r.error; return; }
-      toast('Spelling judge ready on this device'); djShow();
-    };
-    djDel.onclick = async () => { await dev('forget'); toast('Removed the judge from this device'); djInfo.textContent = 'Removed. Download it again to check every word without a server.'; djShow(); };
-  }
   const ju = $('#judgeUrl', root);
   if (ju) ju.onchange = () => {
     const v = ju.value.trim().replace(/\/+$/, '');
     const okUrl = !v || /^https:\/\/[^\s/]+/.test(v) || /^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/.test(v);
     if (!okUrl) { toast('Use an https:// address (or http://127.0.0.1:PORT on this computer)'); ju.value = S.judgeUrl || ''; return; }
-    S.judgeUrl = v; save(); judgeTarget(); helperStatus().then(st => toast(st?.ready ? 'Judge connected' : st ? 'Judge is starting…' : 'Judge not reachable'));
+    S.judgeUrl = v; save(); judgeTarget(); judgeServerStatus().then(st => toast(st?.ready || st?.idle ? 'Teacher connected' : st ? 'The teacher is starting…' : 'Teacher not reachable'));
   };
-  $$('[data-sw]', root).forEach(b => b.onclick = () => { const k = b.dataset.sw; S[k] = !S[k]; b.classList.toggle('on', S[k]); save(); sfx.enabled = S.sfx !== false; if (k === 'sfx' && S.sfx) sfx.start(); if (R) applyLayout(); });
+  $$('[data-sw]', root).forEach(b => b.onclick = () => { const k = b.dataset.sw; S[k] = !S[k]; b.classList.toggle('on', S[k]); save(); sfx.enabled = S.sfx !== false; if (k === 'sfx' && S.sfx) sfx.start(); if (k === 'light') loadModel().catch(() => toast('The model could not be loaded')).then(() => b.classList.toggle('on', !!S.light)); if (R) applyLayout(); });
   $$('[data-sel]', root).forEach(s => s.onchange = () => {
     const k = s.dataset.sel, v = s.value; S[k] = ['speed', 'repeat', 'goal'].includes(k) ? +v : v; save(); applyTheme();
     if (R) { if (k === 'layout') applyLayout(); if (k === 'hint') $('#rd')?.classList.toggle('hint', R.mode === 'memorize' && S.hint === 'first'); if (k === 'speed') player.playbackRate = S.speed; if (k === 'reciter' && R.listen) playAyah(R.listen.ai); }
@@ -721,118 +731,73 @@ function bindSettings(root) {
 }
 function settingsPage() {
   view.innerHTML = `<div class="wrap"><h1 style="font-size:26px;margin-bottom:10px">Settings</h1><div class="card">${settingsBody(false)}</div>
-    <div class="sect">AI model</div><div class="card"><b>Quran recognizer</b><div class="mut sm" style="margin-top:4px">quran-asr-small · Conformer-CTC · 33M parameters · int8<br>Runs entirely on your device (WebAssembly${self.crossOriginIsolated ? ', multi-threaded' : ', single-thread'}). Your voice never leaves your computer.<br>Letter-level word error rate ≈ 2% on professional reciters, ≈ 4.5% on mixed benchmark.</div></div>
+    <div class="sect">AI model</div><div class="card"><b>Quran recognizer</b><div class="mut sm" style="margin-top:4px">One small model follows your recitation and checks its letters and vowels.<br>Runs entirely on your device (${rec.phone ? 'the phone’s own engine' : 'WebAssembly, ' + (self.crossOriginIsolated ? 'multi-threaded' : 'single-thread')}). Your voice never leaves it.<br>${rec.pace ? `Speed on this device: ${Math.round(rec.pace)} ms per check.<br>` : ''}Built on quran-asr-small (Abdou) and taught by Muaalem (obadx), both MIT.</div></div>
     <div class="sect">Data</div><div class="card row"><div class="grow"><b>Reset progress</b><div class="mut sm">Clears streak, sessions, bookmarks and mistakes.</div></div><button class="btn sm ghost" id="reset">Reset</button></div></div>`;
   bindSettings(view);
   $('#reset').onclick = () => { if (confirm('Delete all progress, bookmarks and mistakes?')) { D.pos = { s: 1, a: 1 }; D.days = {}; D.sessions = []; D.mistakes = {}; D.bookmarks = []; save(); toast('Progress reset'); } };
 }
 
 /* ============ AI TAJWEED TEACHER (local Muaalem helper) ============ */
-/* Where the judge runs: the online server in config.json (phones, the web version), a server set in Settings, or this
- * computer (the Windows app). ?judge=PORT or ?judge=URL overrides it for testing. */
-let HELPER = 'http://127.0.0.1:8765', JUDGE_KEY = '', JUDGE_MODEL = '';
+/* The teacher checks how long sounds are held, after a session, with a much larger model. It runs on this computer (the Windows
+ * app), on the server in config.json, or on one set in Settings. ?judge=PORT takes another port of this computer, for testing
+ * (never another server: a link must not decide where a recitation is sent). */
+let HELPER = 'http://127.0.0.1:8765', JUDGE_KEY = '';
 function judgeTarget(cfg = {}) {
   const q = new URLSearchParams(location.search).get('judge');
-  const url = q ? (/^\d+$/.test(q) ? 'http://127.0.0.1:' + q : q) : (S.judgeUrl || cfg.judge || 'http://127.0.0.1:8765');
-  HELPER = url.replace(/\/+$/, ''); JUDGE_KEY = cfg.key || ''; if (cfg.judgeModel) JUDGE_MODEL = cfg.judgeModel;
+  const url = /^\d+$/.test(q) ? 'http://127.0.0.1:' + q : (S.judgeUrl || cfg.judge || 'http://127.0.0.1:8765');
+  HELPER = url.replace(/\/+$/, ''); JUDGE_KEY = cfg.key || '';
 }
 const judgeFetch = (path, opts = {}) => fetch(HELPER + path, { ...opts, headers: { ...(opts.headers || {}), ...(JUDGE_KEY ? { 'X-Ekraa-Key': JUDGE_KEY } : {}) } });
 const MADD = { short: [2, 4, 2], standard: [4, 4, 4], long: [5, 5, 6] };
-/* The judge on this device (phones, or a computer without the Windows app): a worker with the model kept in the
- * browser's storage. Used when no judge answers on this computer or at a server address. */
-let devWorker = null, devSeq = 0; const devWait = new Map();
-function dev(type, data = {}, onProgress) {
-  if (!devWorker) {
-    devWorker = new Worker(new URL('./judge-worker.js', import.meta.url), { type: 'module' });
-    devWorker.onmessage = e => { const w = devWait.get(e.data.id); if (!w) return; if (e.data.progress) { w.onProgress?.(e.data.progress); return; } devWait.delete(e.data.id); w.resolve(e.data); };
-  }
-  const id = ++devSeq;
-  return new Promise(resolve => { devWait.set(id, { resolve, onProgress }); devWorker.postMessage({ id, type, model: JUDGE_MODEL, ...data }, data.wave ? [data.wave.buffer] : []); });
-}
-let judgeWhere = null; // 'server' (this computer's app or an online judge) | 'device'
-async function judgeServerStatus() {
-  try { const c = new AbortController(); setTimeout(() => c.abort(), 1200); const r = await judgeFetch('/status', { signal: c.signal }); return await r.json(); } catch { return null; }
-}
-async function helperStatus() {
-  const st = await judgeServerStatus();
-  if (st) { judgeWhere = 'server'; return st; }
-  if (!navigator.storage?.getDirectory) return null;
-  const d = await dev('status');
-  if (d.stored) { judgeWhere = 'device'; return { ok: true, ready: true, device: 'this device', onDevice: true }; }
-  judgeWhere = null; return null;
-}
-async function judgePiece(s, a, w, pcm) {
-  if (judgeWhere === 'device') { const r = await dev('judge', { wave: pcm, s, a, w }); if (!r.ok) throw new Error(r.error); return r.result; }
-  let resp; // an online judge may say "busy" or "too many requests": wait a little and try again
-  for (let tries = 0; tries < 4; tries++) { resp = await judgeFetch(`/judge?s=${s}&a=${a}&w=${w}`, { method: 'POST', body: pcm.buffer }); if (resp.status !== 429 && resp.status !== 503) break; await sleep(1500 * (tries + 1)); }
-  return resp.json();
+/** load: also have it load its model (on this computer it does so only when it is needed) */
+async function judgeServerStatus(load) {
+  try { const c = new AbortController(); setTimeout(() => c.abort(), 1200); const r = await judgeFetch(load ? '/load' : '/status', { signal: c.signal, method: load ? 'POST' : 'GET' }); return await r.json(); } catch { return null; }
 }
 function clearTajweedMarks() { R?.els?.forEach(el => { el.classList.remove('tjerr', 'sperr'); el.removeAttribute('data-tj'); }); if (R) R.tj = {}; }
 async function tajweedCard(box) {
   if (!box) return;
   const draw = html => { if (box.isConnected) box.innerHTML = html; };
   const adv = '<div class="mut" style="font-size:11px;margin-top:10px;line-height:1.4">AI advisory: this teacher is an AI model that may make mistakes. It is for assistance only and must not be relied upon. It is not a replacement for a proficient, authorized teacher, because the Quran is only received through oral transmission (mushafahah).</div>';
-  const st0 = await helperStatus(), st = st0?.onDevice ? null : st0; // the madd / ghunnah teacher needs the full judge (Windows app or a server)
+  const st = await judgeServerStatus();
   const last = R?.last;
   if (!last || !last.counted.length) { draw(`<b>AI tajweed teacher</b><div class="mut sm">Recite at least one full ayah to enable the check.</div>`); return; }
   if (!st) { draw(`<b>AI tajweed teacher</b><div class="mut sm" style="margin:4px 0 8px">Checks elongation (madd), nasal sounds (ghunnah), letters and vowels with the Muaalem model. It runs on your computer — start it with <code>python serve.py --tajweed</code> (or <code>helper\\run-helper.bat</code>), then reopen this summary.</div>${adv}`); return; }
-  if (!st.ready) { draw(`<b>AI tajweed teacher</b><div class="mut sm">${st.error ? 'Model failed: ' + esc(st.error) : 'The model is still loading… try again in a moment.'}</div><button class="btn sm ghost" data-retry style="margin-top:8px">Retry</button>${adv}`); $('[data-retry]', box).onclick = () => tajweedCard(box); return; }
-  draw(`<div class="row"><div class="grow"><b>AI tajweed teacher</b><div class="mut sm">${last.counted.length} ayah${last.counted.length > 1 ? 's' : ''} ready · runs on ${esc(st.device.toUpperCase())}</div></div><button class="btn sm" data-tj>Check tajweed</button></div><div id="tjout"></div>${adv}`);
+  if (!st.ready && !st.idle) { draw(`<b>AI tajweed teacher</b><div class="mut sm">${st.error ? 'Model failed: ' + esc(st.error) : 'The model is still loading… try again in a moment.'}</div><button class="btn sm ghost" data-retry style="margin-top:8px">Retry</button>${adv}`); $('[data-retry]', box).onclick = () => tajweedCard(box); return; }
+  draw(`<div class="row"><div class="grow"><b>AI tajweed teacher</b><div class="mut sm">${last.counted.length} ayah${last.counted.length > 1 ? 's' : ''} ready · ${st.ready ? 'runs on ' + esc(st.device.toUpperCase()) : 'the teacher loads when you start the check'}</div></div><button class="btn sm" data-tj>Check tajweed</button></div><div id="tjout"></div>${adv}`);
   $('[data-tj]', box).onclick = async e => {
-    e.currentTarget.disabled = true; e.currentTarget.textContent = 'Analyzing…';
-    await runTajweed(last, $('#tjout', box), e.currentTarget);
+    const btn = e.currentTarget; btn.disabled = true;
+    for (let n = 0, now = st; !now?.ready && !now?.error && n < 90; n++) { btn.textContent = 'Loading…'; now = await judgeServerStatus(true); if (!now?.ready) await new Promise(f => setTimeout(f, 1000)); }
+    btn.textContent = 'Analyzing…';
+    await runTajweed(last, $('#tjout', box), btn);
   };
 }
-/** The spelling judge. The live follower guesses words from context, so it cannot be trusted with mistakes. Each stretch of
- *  speech between two pauses goes to the phonetic model, which writes down the sounds it actually hears and compares them
- *  with the text. It decides what is green and what is red. */
-function segment(sess, level, dt) {
-  if (!S.judge) return;
-  const voice = level > Math.max(0.01, 0.12 * (sess.peak || 0));
-  if (voice) { sess.seg ??= Math.max(0, sess.samples - 1024 - 3200); sess.quiet = 0; }
-  else if (sess.seg !== null) sess.quiet += dt;
-  if (sess.seg === null) return;
-  if (sess.quiet >= 0.3 || sess.samples - sess.seg > 16000 * 14) {
-    sess.queue.push([sess.seg, sess.samples]); sess.quiet = 0; sess.seg = voice ? sess.samples : null;
-    runJudge(sess);
-  }
+/* The spelling judge (js/judge.js). The live follower leans towards the words it expects, so it cannot be trusted with mistakes:
+ * the sounds the same model writes down are compared with the text, and that decides what is green and what is red. */
+const wordAt = k => { const e = R.E[Math.min(k, R.E.length - 1)]; return { a: R.s.ayahs[e.ai].i, w: e.wi }; };
+function newJudge(sess, k) {
+  const { a, w } = wordAt(k); sess.judge = new Judge(R.s.n, a, w);
+  sess.ruled = new Map([...(sess.ruled || [])].filter(x => x[0] < k || x[1].mark !== 'ok')); // word -> {mark, st, live: its stretch is still being said, left: in a passage that was left out}
 }
-function runJudge(sess) { // one request at a time, in order; resolves when the queue is empty
-  if (sess.working) return sess.working;
-  const view = R;
-  sess.working = (async () => {
-    while (sess.queue.length && R === view) {
-      if (!sess.judgeOn) { const st = await helperStatus(); if (!st?.ready) { sess.queue.shift(); continue; } sess.judgeOn = true; }
-      const [from, to] = sess.queue.shift();
-      if (to - from < 5600) continue;
-      try {
-        const res = await judgePiece(view.s.n, sess.jp.a, sess.jp.w, audioSlice(sess, from, to));
-        if (res.error) throw new Error(res.error);
-        if (R !== view || (R.sess && R.sess !== sess)) break;
-        applyJudgement(sess, res);
-      } catch (e) { console.warn('spelling judge', e); }
-    }
-  })().finally(() => { sess.working = null; });
-  return sess.working;
-}
-function applyJudgement(sess, res) {
-  const kOf = (a, w) => R.E.findIndex(x => x.wi === w && R.s.ayahs[x.ai].i === a);
+const RANK = { ok: 0, letter: 1, skip: 1, sperr: 2 };
+function applyJudgement(sess, { words, skipped }) {
   const tr = sess.tr; let bad = 0; R.tj ||= {};
-  for (const v of res.words) {
-    const k = kOf(v.a, v.w), el = R.els[k]; if (k < 0 || !el) continue;
-    if (el.dataset.j && tr.st[k] >= ST.LETTER && v.ok) continue; // a mistake already made stays, even if the word is read right later
-    el.classList.remove('ok', 'wait', 'letter', 'wrong', 'skip', 'sperr'); el.removeAttribute('data-h'); el.dataset.j = '1';
-    tr.fin[k] = 1; tr.st[k] = v.ok ? ST.OK : ST.LETTER; tr.heard[k] = '';
-    if (v.ok) { el.classList.add('ok'); delete R.tj[k]; el.removeAttribute('data-tj'); }
-    else if (v.soft) { el.classList.add('letter'); R.tj[k] = [`The ${v.letters[0]} sounded light, like ${v.letters[1]}. Raise the back of your tongue.`]; el.dataset.tj = R.tj[k][0]; } // yellow: a heavy letter said lightly
-    else if (v.unsure) { el.classList.add('letter'); R.tj[k] = ['Check this word: it may not have sounded as written, but the judge is not sure']; el.dataset.tj = R.tj[k][0]; } // yellow: unsure
-    else { bad++; el.classList.add('sperr'); R.tj[k] = [v.heard ? 'It did not sound as written here' : 'This word was not heard']; el.dataset.tj = R.tj[k][0]; }
-    if (k > tr.last && sess.active) tr.last = k;
+  for (const v of [...words, ...skipped.map(x => ({ ...x, left: true }))]) {
+    const k = R.E.findIndex(x => x.wi === v.w && R.s.ayahs[x.ai].i === v.a), el = R.els[k]; if (!el) continue;
+    const gone = v.left || (!v.ok && v.heard.length < 0.35 * v.expected.length); // not said, or another word in its place
+    const mark = gone ? 'skip' : v.ok ? 'ok' : v.soft || v.unsure ? 'letter' : 'sperr', old = sess.ruled.get(k);
+    if (old && (v.left || (!old.live && !old.left && RANK[mark] <= RANK[old.mark]))) continue; // a mistake already made stays, even if the word is read right later; a passage that was left out may still be read
+    if (sess.active && !gone) tr.reach(k); // the cursor follows over a word or two; a bigger gap is for the follower to judge (tr.leapt)
+    if (old?.mark === mark) { old.live &&= !!v.live; old.left &&= !!v.left; continue; }
+    const st = v.ok ? ST.OK : gone ? ST.SKIPPED : !v.unsure && v.n > 0.6 * v.expected.length ? ST.WRONG : ST.LETTER;
+    sess.ruled.set(k, { mark, st, live: !!v.live, left: !!v.left });
+    el.classList.remove('ok', 'wait', 'letter', 'wrong', 'skip', 'sperr'); el.classList.add(mark); el.removeAttribute('data-h'); el.dataset.j = '1';
+    tr.fin[k] = 1; tr.st[k] = st; tr.heard[k] = '';
+    if (mark === 'sperr' || mark === 'skip') bad++;
+    const why = v.ok ? '' : gone ? 'This word was not heard' : v.soft ? `The ${v.letters[0]} sounded light, like ${v.letters[1]}. Raise the back of your tongue.` // yellow: a heavy letter said lightly
+      : v.unsure ? 'Check this word: it may not have sounded as written, but the judge is not sure' : 'It did not sound as written here';
+    if (why) { R.tj[k] = [why]; el.dataset.tj = why; } else { delete R.tj[k]; el.removeAttribute('data-tj'); }
   }
-  for (const v of res.skipped || []) { const k = kOf(v.a, v.w), el = R.els[k]; if (el && !el.dataset.j) { el.classList.remove('ok', 'wait'); el.classList.add('skip'); tr.st[k] = ST.SKIPPED; tr.fin[k] = 1; } }
-  if (res.next) sess.jp = res.next;
   if (bad) sfx.mistake();
-  if (sess.active) updateStats();
 }
 function audioSlice(last, a, b) { // samples [a, b) of the session audio
   const out = new Float32Array(Math.max(0, b - a)); let pos = 0;
@@ -874,7 +839,7 @@ async function runTajweed(last, out, btn) {
     const pcm = audioSlice(last, a, b);
     try {
       const r = await judgeFetch(`/analyze?s=${R.s.n}&a=${ay.i}&monfasel=${preset[0]}&mottasel=${preset[1]}&aared=${preset[2]}`, { method: 'POST', body: pcm.buffer.slice(pcm.byteOffset, pcm.byteOffset + pcm.byteLength) });
-      const j = await r.json(); if (j.error) throw new Error(j.error); results.push({ ai, ...j });
+      const j = await r.json(); if (j.error) throw new Error(j.error); results.push({ ...j, ai });
     } catch (e) { results.push({ ai, error: String(e.message || e) }); }
   }
   paintTajweed(results);
@@ -888,7 +853,7 @@ async function runTajweed(last, out, btn) {
     if (!r.issues.length) return `<div class="mi tjc">${head('sounds right ✓', 'brand')}<div class="mut sm">No difference from the standard reading.</div></div>`;
     return `<div class="mi tjc">${head(r.issues.length + ' to review', 'warn')}${r.issues.map(x => {
       const w = ay.words[x.word], k = KIND[x.kind] || 'warn';
-      return `<div class="tji ${k}"><div class="ar tjw">${esc(w ? w.plain : '')}</div><div class="grow"><span class="tjtag ${k}">${esc(x.tag || x.kind)}</span><div class="sm" style="margin-top:3px">${esc(x.msg)}</div>${x.tip ? `<div class="mut sm" style="margin-top:2px">💡 ${esc(x.tip)}</div>` : ''}</div><button class="ib" data-hearw="${r.ai}:${x.word}" title="Hear the correct word">${ic('volume')}</button></div>`;
+      return `<div class="tji ${k}"><div class="ar tjw">${esc(w ? w.plain : '')}</div><div class="grow"><span class="tjtag ${k}">${esc(x.tag || x.kind)}</span><div class="sm" style="margin-top:3px">${esc(x.msg)}</div>${x.tip ? `<div class="mut sm" style="margin-top:2px">💡 ${esc(x.tip)}</div>` : ''}</div><button class="ib" data-hearw="${r.ai}:${+x.word}" title="Hear the correct word">${ic('volume')}</button></div>`;
     }).join('')}</div>`;
   };
   out.innerHTML = `<div style="margin-top:12px"><div class="sm" style="margin-bottom:8px"><b>${real ? real + ' thing' + (real > 1 ? 's' : '') + ' to practise' : 'Nothing to correct'}</b> <span class="mut">· compared with the standard Hafs reading (madd ${esc(S.madd)})</span></div>${results.map(card).join('') || '<div class="mut sm">Nothing to analyze.</div>'}${real ? '<div class="mut sm" style="margin-top:6px">Marked words are underlined in the text. Tap the speaker to hear the correct word.</div>' : ''}</div>`;
@@ -910,12 +875,19 @@ function paintTajweed(results) {
 
 /* ============ boot ============ */
 (async () => {
-  if ('serviceWorker' in navigator && !navigator.webdriver && location.hostname !== 'appassets.androidplatform.net') navigator.serviceWorker.register('sw.js').catch(() => {}); // works offline after the first visit
+  const sw = !navigator.webdriver && location.hostname !== 'appassets.androidplatform.net' && navigator.serviceWorker, firstVisit = sw && !sw.controller;
+  if (sw) sw.register('sw.js').catch(() => {}); // works offline after the first visit
   judgeTarget(await fetch('config.json', { cache: 'no-store' }).then(r => (r.ok ? r.json() : {})).catch(() => ({})));
   try { await Q.load(); } catch (e) { view.innerHTML = '<div class="loading">Could not load Quran data. Run <code>python tools/build_data.py</code> once, then start the app with <code>python serve.py</code>.</div>'; console.error(e); return; }
   window.__app = { Q, rec, get R() { return R; }, D };
+  navigator.storage?.getDirectory?.()?.then(async d => { for (const n of ['judge.web.onnx', 'judge.web.onnx.part', 'judge.int8.onnx']) await d.removeEntry(n).catch(() => {}); }).catch(() => {}); // the old 611 MB judge, no longer used
   router();
   // warm the AI model in the background so the first recitation starts instantly
-  setTimeout(() => ensureModelQuiet(), 800);
+  setTimeout(async () => {
+    await ensureModelQuiet();
+    if (!firstVisit || !sw.controller) return; // what was loaded before sw.js took over goes into its store now
+    const own = performance.getEntriesByType('resource').map(r => r.name).filter(u => u.startsWith(location.origin));
+    for (const u of new Set(['./', 'js/mic-worklet.js', ...own].map(u => new URL(u, location.href).href))) await fetch(u).catch(() => {});
+  }, 800);
 })();
-async function ensureModelQuiet() { try { await rec.load(); modelReady = true; } catch (e) { console.warn('model preload failed', e); } }
+async function ensureModelQuiet() { try { await loadModel(); } catch (e) { console.warn('model preload failed', e); } }

@@ -111,7 +111,8 @@ def start_helper():
                 open(os.path.join(d, "judge-error.txt"), "w", encoding="utf-8").write(traceback.format_exc())
             except OSError:
                 pass
-    cands = [os.environ.get("TARTEEL_HELPER", ""), os.path.join(EXE_DIR, "helper"), os.path.join(EXE_DIR, "..", "helper"), r"D:\tarteel\helper"]
+    # only the folder you name or the app's own: what lies there gets started, and other accounts on this PC can write to most other places
+    cands = [os.environ.get("TARTEEL_HELPER", ""), os.path.join(EXE_DIR, "helper")]
     for d in cands:
         py = os.path.join(d, ".venv", "Scripts", "python.exe") if d else ""
         if py and os.path.exists(py) and os.path.exists(os.path.join(d, "server.py")):

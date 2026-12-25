@@ -1,11 +1,14 @@
-// Real-time Quran recognizer: Kaldi fbank (JS) -> quran-asr-small (Conformer-CTC, int8 ONNX) -> greedy CTC.
-// Runs fully on-device with onnxruntime-web (WASM).
+// Real-time Quran recognizer: Kaldi fbank (JS) -> one Conformer-CTC model (int8 ONNX) -> letters for the live follower and
+// every sound for the spelling judge. Runs fully on the device: onnxruntime-web (WASM), or Android's own engine in the app.
 import * as ort from '../vendor/ort.wasm.min.mjs';
+import { native } from './native.js';
 
 ort.env.wasm.wasmPaths = new URL('../vendor/', import.meta.url).href;
 ort.env.wasm.numThreads = self.crossOriginIsolated ? Math.min(4, navigator.hardwareConcurrency || 2) : 1;
 
 const SR = 16000, SHIFT = 160, LEN = 400, NFFT = 512, NBINS = 80;
+export const ROW = 640; // samples per row of the model's output (40 ms)
+const FULL = { file: '../models/ekraa.int8.onnx', bytes: 36e6 }, LIGHT = { file: '../models/ekraa-light.int8.onnx', bytes: 18e6 };
 const EPS = 1.1920929e-7;
 const VOCAB = ['', ...'ءابتثجحخدذرزسشصضطظعغفقكلمنهوي', ' '];
 
@@ -46,58 +49,73 @@ function fft() { // in-place radix-2 on re/im (already bit-reversed)
   }
 }
 
-export function fbank(wave) {
-  const n = wave.length, T = Math.floor((n + SHIFT / 2) / SHIFT);
-  const out = new Float32Array(T * NBINS), fr = new Float32Array(LEN);
-  for (let t = 0; t < T; t++) {
-    const base = t * SHIFT + SHIFT / 2 - LEN / 2;
-    let mean = 0;
-    for (let i = 0; i < LEN; i++) {
-      let k = base + i;
-      if (k < 0) k = -k - 1;
-      if (k >= n) k = 2 * n - 1 - k;
-      k = k < 0 ? 0 : k >= n ? n - 1 : k;
-      fr[i] = wave[k]; mean += fr[i];
-    }
-    mean /= LEN;
-    for (let i = 0; i < LEN; i++) fr[i] -= mean;
-    for (let i = LEN - 1; i > 0; i--) fr[i] = (fr[i] - 0.97 * fr[i - 1]) * WINDOW[i];
-    fr[0] = fr[0] * (1 - 0.97) * WINDOW[0];
-    for (let i = 0; i < NFFT; i++) { const s = REV[i]; re[i] = s < LEN ? fr[s] : 0; im[i] = 0; }
-    fft();
-    for (let i = 0; i < NFFT / 2; i++) pw[i] = re[i] * re[i] + im[i] * im[i];
-    for (let b = 0; b < NBINS; b++) {
-      const { s, w } = BANKS[b]; let a = 0;
-      for (let i = 0; i < w.length; i++) a += pw[s + i] * w[i];
-      out[t * NBINS + b] = Math.log(a < EPS ? EPS : a);
-    }
+const fr = new Float32Array(LEN);
+/** features of frame t of wave[0..n), written to out at o; samples past the ends are mirrored */
+function frame(wave, n, t, out, o) {
+  const base = t * SHIFT + SHIFT / 2 - LEN / 2;
+  let mean = 0;
+  for (let i = 0; i < LEN; i++) {
+    let k = base + i;
+    if (k < 0) k = -k - 1;
+    if (k >= n) k = 2 * n - 1 - k;
+    k = k < 0 ? 0 : k >= n ? n - 1 : k;
+    fr[i] = wave[k]; mean += fr[i];
   }
+  mean /= LEN;
+  for (let i = 0; i < LEN; i++) fr[i] -= mean;
+  for (let i = LEN - 1; i > 0; i--) fr[i] = (fr[i] - 0.97 * fr[i - 1]) * WINDOW[i];
+  fr[0] = fr[0] * (1 - 0.97) * WINDOW[0];
+  for (let i = 0; i < NFFT; i++) { const s = REV[i]; re[i] = s < LEN ? fr[s] : 0; im[i] = 0; }
+  fft();
+  for (let i = 0; i < NFFT / 2; i++) pw[i] = re[i] * re[i] + im[i] * im[i];
+  for (let b = 0; b < NBINS; b++) {
+    const { s, w } = BANKS[b]; let a = 0;
+    for (let i = 0; i < w.length; i++) a += pw[s + i] * w[i];
+    out[o + b] = Math.log(a < EPS ? EPS : a);
+  }
+}
+export function fbank(wave) {
+  const n = wave.length, T = Math.floor((n + SHIFT / 2) / SHIFT), out = new Float32Array(T * NBINS);
+  for (let t = 0; t < T; t++) frame(wave, n, t, out, t * NBINS);
   return { feats: out, frames: T };
 }
 
 /* ---------- Recognizer ---------- */
 export class Recognizer {
-  constructor() { this.session = null; this.buf = new Float32Array(SR * 40); this.len = 0; this.total = 0; }
+  constructor() { this.session = this.phone = null; this.buf = new Float32Array(SR * 40); this.feats = new Float32Array((SR * 40 / SHIFT + 1) * NBINS); this.reset(); }
 
-  async load(onProgress) {
-    if (this.session) return;
-    const url = new URL('../models/quran-asr-small.int8.onnx', import.meta.url).href;
-    const res = await fetch(url);
+  /** light: the half-size model, for slow devices. Asked for while the other one is in use, it takes its place once it is there. */
+  load(onProgress, light = false) {
+    if (onProgress) this.tell = onProgress; // several may wait for the same model
+    if (this.loading && this.light === light) return this.loading;
+    const { light: before, loading } = this, has = this.session || this.phone;
+    this.light = light;
+    return this.loading = this.open(light).catch(e => { if (this.light === light) { this.light = before; this.loading = has ? loading : null; } throw e; });
+  }
+  async open(light) {
+    if (native) { // in the Android app the phone's own engine is many times faster than the web view
+      try { await native.ready(); native.use(light); this.phone = native; this.pace = 0; return; } catch (e) { console.warn('phone engine', e); }
+    }
+    const { file, bytes: about } = light ? LIGHT : FULL, res = await fetch(new URL(file, import.meta.url).href);
     if (!res.ok) throw new Error('model file missing');
-    const size = +res.headers.get('content-length') || 36081762, reader = res.body.getReader(), parts = [];
+    const size = +res.headers.get('content-length') || about, reader = res.body.getReader(), parts = [];
     let got = 0;
-    for (;;) { const { done, value } = await reader.read(); if (done) break; parts.push(value); got += value.length; onProgress?.(Math.min(1, got / size)); }
+    for (;;) { const { done, value } = await reader.read(); if (done) break; parts.push(value); got += value.length; this.tell?.(Math.min(1, got / size)); }
     const bytes = new Uint8Array(got); let o = 0; for (const p of parts) { bytes.set(p, o); o += p.length; }
-    this.session = await ort.InferenceSession.create(bytes, { executionProviders: ['wasm'], graphOptimizationLevel: 'all' });
+    const old = this.session, next = await ort.InferenceSession.create(bytes, { executionProviders: ['wasm'], graphOptimizationLevel: 'all' });
+    if (this.light !== light) { await next.release(); return this.loading; } // the other one was asked for in the meantime
+    this.session = next; this.pace = 0; await old?.release();
     await this.infer(new Float32Array(SR)); // warm-up
   }
 
-  reset() { this.len = 0; this.total = 0; this.floor = 0; }
+  reset() { this.len = 0; this.total = 0; this.floor = 0; this.done = 0; } // done: frames whose features are ready
   /** forget everything older than the last `sec` seconds (the reciter restarted: old speech must not leak into the window) */
   cutFrom(sec) { this.floor = Math.max(this.floor || 0, this.len - Math.round(sec * SR)); }
   feed(chunk) {
     if (this.len + chunk.length > this.buf.length) { // keep newest 25 s
-      const keep = SR * 25, sh = this.len - keep; this.buf.copyWithin(0, sh, this.len); this.len = keep; this.floor = Math.max(0, (this.floor || 0) - sh);
+      const sh = Math.floor((this.len - SR * 25) / ROW) * ROW, f = sh / SHIFT; // whole rows, so everything stays on the same grid
+      this.buf.copyWithin(0, sh, this.len); this.len -= sh; this.floor = Math.max(0, this.floor - sh);
+      this.feats.copyWithin(0, f * NBINS, this.done * NBINS); this.done = Math.max(0, this.done - f);
     }
     this.buf.set(chunk, this.len); this.len += chunk.length; this.total += chunk.length;
   }
@@ -113,20 +131,30 @@ export class Recognizer {
     return rh > 0.012 && rh > 0.4 * ra;
   }
 
-  async infer(wave) {
-    const { feats, frames } = fbank(wave);
-    if (frames < 8) return { text: '', frames: [] };
-    const x = new ort.Tensor('float32', feats, [1, frames, NBINS]);
-    const xl = new ort.Tensor('int64', BigInt64Array.from([BigInt(frames)]), [1]);
-    const r = await this.session.run({ x, x_lens: xl });
-    const lp = r.log_probs.data, V = VOCAB.length, T = r.log_probs.dims[1];
-    const ids = new Int16Array(T); const conf = new Float32Array(T);
-    for (let t = 0; t < T; t++) { let b = 0, bv = -1e9; for (let v = 0; v < V; v++) { const q = lp[t * V + v]; if (q > bv) { bv = q; b = v; } } ids[t] = b; conf[t] = Math.exp(bv); }
-    let prev = -1, text = '';
-    for (let t = 0; t < T; t++) { const id = ids[t]; if (id !== prev && id !== 0) text += VOCAB[id]; prev = id; }
-    return { text: text.replace(/\s+/g, ' ').trim(), T, lp: lp.slice(0, T * V), V };
+  /** features [frames, 80] -> {text, T, lp, V, ph}: letters and sounds as log-probabilities, T rows of 40 ms; null when a newer request took this one's place */
+  async run(feats, frames) {
+    if (frames < 8) return { text: '', T: 0 };
+    let lp, T, ph; const V = VOCAB.length;
+    if (this.phone) { const r = await this.phone.run(feats, frames); if (!r) return null; ({ lp, T, ph } = r); }
+    else {
+      const r = await this.session.run({ x: new ort.Tensor('float32', feats, [1, frames, NBINS]), x_lens: new ort.Tensor('int64', BigInt64Array.of(BigInt(frames)), [1]) });
+      lp = r.log_probs.data; T = r.log_probs.dims[1]; ph = r.phonemes?.data;
+    }
+    let prev = 0, text = '';
+    for (let t = 0; t < T; t++) { let b = 0, bv = -1e9; for (let v = 0; v < V; v++) { const q = lp[t * V + v]; if (q > bv) { bv = q; b = v; } } if (b !== prev && b) text += VOCAB[b]; prev = b; }
+    return { text: text.replace(/\s+/g, ' ').trim(), T, lp, V, ph };
   }
-  recognize(sec) { return this.infer(this.tail(sec)); }
+  infer(wave) { const { feats, frames } = fbank(wave); return this.run(feats, frames); }
+  /** The last `sec` seconds. Features are kept from pass to pass, so only new sound costs anything.
+   *  Adds g (the session row where the answer starts) and span ([first sample, samples]). */
+  async recognize(sec) {
+    const n = this.len, a = Math.min(n, Math.ceil(Math.max(this.floor, n - Math.round(sec * SR)) / ROW) * ROW), base = this.total - n;
+    const f0 = a / SHIFT, T = Math.floor((n - a + SHIFT / 2) / SHIFT);
+    while (this.done * SHIFT + 280 <= n) frame(this.buf, n, this.done, this.feats, this.done++ * NBINS);
+    for (let f = Math.max(f0, this.done); f < f0 + T; f++) frame(this.buf, n, f, this.feats, f * NBINS); // the last two reach past the end: mirrored now, done properly once the sound is there
+    const out = await this.run(this.feats.slice(f0 * NBINS, (f0 + T) * NBINS), T);
+    return out && { ...out, g: (base + a) / ROW, span: [base + a, n - a] };
+  }
 }
 
 /* ---------- Microphone (AudioWorklet, 16 kHz) ---------- */

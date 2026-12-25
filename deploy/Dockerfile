@@ -1,4 +1,4 @@
-# The Ekraa judge as an online service (int8 ONNX, no PyTorch). Build from the project folder:
+# The Ekraa tajweed teacher (madd and ghunnah after a session) as an online service (int8 ONNX, no PyTorch). Build from the project folder:
 #   docker build -f deploy/Dockerfile -t ekraa-judge .
 FROM python:3.11-slim
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 EKRAA_PUBLIC=1 EKRAA_TRUST_PROXY=1 PORT=8080

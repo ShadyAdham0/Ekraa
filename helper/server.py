@@ -20,13 +20,7 @@ try:  # the small int8 ONNX judge (no PyTorch); the full model is only used when
     LITE = os.path.exists(os.path.join(lite.DIR, "judge.int8.onnx")) and not os.environ.get("EKRAA_FULL_MODEL")
 except ImportError:
     LITE = False
-if not LITE:
-    import torch
-    from quran_muaalem import Muaalem
-try:
-    from quran_muaalem.explain import segment_groups
-except ImportError:
-    segment_groups = None
+segment_groups = None  # comes with the full model (see load_model: PyTorch is loaded only when the model is needed)
 
 
 class _Out:  # same shape as the full model's output, phonemes only
@@ -81,13 +75,20 @@ lock = threading.Lock()
 
 
 def load_model():
+    global segment_groups
     state["loading"] = True
     try:
+        try:
+            from quran_muaalem.explain import segment_groups
+        except ImportError:
+            pass
         if LITE:
             t0 = time.time()
             state["model"], state["device"], state["ready"] = LiteModel(), "cpu (int8)", True
             print(f"small model ready in {time.time() - t0:.1f}s", flush=True)
             return
+        import torch
+        from quran_muaalem import Muaalem
         dev = "cuda" if torch.cuda.is_available() else "cpu"
         torch.set_num_threads(max(1, (os.cpu_count() or 4) // 2))  # leave cores for the live follower, which runs while this judges
         t0 = time.time()
@@ -101,6 +102,17 @@ def load_model():
         print("model failed:", e, flush=True)
     finally:
         state["loading"] = False
+
+
+def idle(): return not (state["ready"] or state["loading"] or state["error"])
+
+
+def wake():
+    """Loads the model the first time it is asked for: it is large (611 MB), and most sessions never use it."""
+    with lock:
+        if idle():
+            state["loading"] = True
+            threading.Thread(target=load_model, daemon=True).start()
 
 
 def moshaf_from(q):
@@ -274,9 +286,12 @@ class H(BaseHTTPRequestHandler):
     def do_OPTIONS(self):
         self.send_response(204); self._cors(); self.end_headers()
 
+    def _status(self):
+        self._json(200, {"ok": True, "ready": state["ready"], "idle": idle(), "loading": state["loading"], "device": state["device"], "error": state["error"], "model": "obadx/muaalem-model-v3_2" + (" (int8 ONNX)" if LITE else "")})
+
     def do_GET(self):
         if urlparse(self.path).path == "/status":
-            return self._json(200, {"ok": True, "ready": state["ready"], "loading": state["loading"], "device": state["device"], "error": state["error"], "model": "obadx/muaalem-model-v3_2" + (" (int8 ONNX)" if LITE else "")})
+            return self._status()
         self._json(404, {"error": "not found"})
 
     def do_POST(self):
@@ -291,6 +306,8 @@ class H(BaseHTTPRequestHandler):
         if PUBLIC and too_many(ip):
             return self._json(429, {"error": "too many requests, slow down"})
         u = urlparse(self.path); q = parse_qs(u.query)
+        if u.path == "/load":
+            wake(); return self._status()
         if u.path not in ("/analyze", "/judge"): return self._json(404, {"error": "not found"})
         if not state["ready"]: return self._json(503, {"error": "model still loading"})
         try:
@@ -327,9 +344,10 @@ class H(BaseHTTPRequestHandler):
 
 
 def serve():
-    threading.Thread(target=load_model, daemon=True).start()
+    if PUBLIC:  # on this computer the app asks for it (POST /load)
+        wake()
     srv = ThreadingHTTPServer(("0.0.0.0" if PUBLIC else "127.0.0.1", PORT), H)
-    print(f"Tajweed helper on http://127.0.0.1:{PORT} (loading model...)", flush=True)
+    print(f"Tajweed helper on http://127.0.0.1:{PORT} ({'loading model...' if PUBLIC else 'the model loads when it is first needed'})", flush=True)
     srv.serve_forever()
 
 

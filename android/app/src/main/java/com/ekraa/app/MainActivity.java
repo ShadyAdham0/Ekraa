@@ -25,11 +25,13 @@ public class MainActivity extends Activity {
     private static final String HOST = "appassets.androidplatform.net";
     private static final int MIC = 1;
     private WebView web;
+    private Engine engine;
     private PermissionRequest waiting;
 
     @Override
     protected void onCreate(Bundle state) {
         super.onCreate(state);
+        engine = new Engine(this); // first, so the model loads while the page starts
         web = new WebView(this);
         setContentView(web);
         WebSettings s = web.getSettings();
@@ -70,6 +72,7 @@ public class MainActivity extends Activity {
                 }
             }
         });
+        Bridge.attach(web, engine, "https://" + HOST);
         if (state == null) web.loadUrl("https://" + HOST + "/assets/index.html");
         else web.restoreState(state);
     }
@@ -92,6 +95,13 @@ public class MainActivity extends Activity {
     public void onBackPressed() {
         if (web.canGoBack()) web.goBack();
         else super.onBackPressed();
+    }
+
+    @Override
+    protected void onDestroy() {
+        engine.close();
+        web.destroy(); // the page would go on asking the closed engine, with the microphone still open
+        super.onDestroy();
     }
 
     /** Serves the app's files with the right types and the two headers that let the models use shared memory. */

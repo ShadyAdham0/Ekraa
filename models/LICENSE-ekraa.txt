@@ -1,0 +1,15 @@
+ekraa.int8.onnx: the speech model of Ekraa (letters for the live follower, every sound for the spelling judge)
+ekraa-light.int8.onnx: the same at half the size, for slow devices
+
+MIT License, like the code of this repository (see ../LICENSE).
+
+Where they come from:
+- Their starting points are quran-asr-small (https://huggingface.co/Abdou/quran-asr-small) and, for the light one,
+  quran-asr-tiny (https://huggingface.co/Abdou/quran-asr-tiny), both by Abdou, MIT License, Copyright (c) 2026 Abdou.
+  The full text is in LICENSE-quran-asr-small.txt.
+- They learned to write down sounds from Muaalem by obadx (https://huggingface.co/obadx/muaalem-model-v3_2), MIT License.
+- They were trained on "Quranic Audio Dataset" by RetaSy (https://huggingface.co/datasets/RetaSy/quranic_audio_dataset),
+  Creative Commons Attribution 4.0, and on recitations from everyayah.com. No recording is part of these files.
+
+AI advisory: these models may make mistakes. They are for assistance only and must not be relied upon. They are not a
+replacement for a proficient, authorized teacher, because the Quran is only received through oral transmission (mushafahah).
